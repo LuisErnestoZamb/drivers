@@ -1,0 +1,12 @@
+# Hard constraint (AGENTS.md "Mistakes to avoid"): NEVER use
+# `-C target-cpu=native`. The build host is a modern machine; the target is a
+# Core2 Duo T7400 whose ISA ceiling is SSSE3 (no SSE4.1/4.2, no POPCNT, no
+# AVX) — baseline is x86-64-v1. `target-cpu=x86-64` compiles without SSE3+,
+# well under that ceiling, and matches the kernel repo's
+# `.cargo/config.toml`, so a crate tested here and linked into the kernel
+# there is compiled under the same rules.
+#
+# This section applies only to builds that target `x86_64-unknown-none`
+# (the kernel); host `cargo test`/`cargo fmt` runs are unaffected by it.
+[target.x86_64-unknown-none]
+rustflags = ["-C", "target-cpu=x86-64"]

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["gma950"]
+
+[workspace.package]
+edition = "2024"
+# The repo is public; crates are published=false (consumed as git/path
+# dependencies by the kernel workspace, never to crates.io).
+publish = false
+
+# The kernel never unwinds; the driver crates share that assumption so a
+# release artifact pulled into the kernel cannot drag unwinding in.
+[profile.release]
+panic = "abort"

@@ -1,0 +1,8 @@
+[package]
+name = "gma950"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Intel GMA950 (945G GMCH) display driver wire logic for reemplazo"
+
+[dependencies]
