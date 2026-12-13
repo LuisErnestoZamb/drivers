@@ -58,16 +58,62 @@ pub const DPLL_REFCLK_DEFAULT: u32 = 0 << 13; // 96 MHz default
 /// LVDS port bits.
 pub const LVDS_PORT_EN: u32 = 1 << 31;
 pub const LVDS_PIPE_B_SELECT: u32 = 1 << 30;
-/// Power-up A0A2 + CLKA (bits 9:8 = 00 = power up).
-pub const LVDS_A0A2_CLKA_POWER_UP: u32 = 0;
+/// LVDS A0-A2 + CLKA power bits (bits 9:8).
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1462-1464:
+///   LVDS_A0A2_CLKA_POWER_MASK = (3 << 8)
+///   LVDS_A0A2_CLKA_POWER_DOWN = (0 << 8)
+///   LVDS_A0A2_CLKA_POWER_UP = (3 << 8)
+pub const LVDS_A0A2_CLKA_POWER_MASK: u32 = 3 << 8;
+pub const LVDS_A0A2_CLKA_POWER_DOWN: u32 = 0 << 8;
+pub const LVDS_A0A2_CLKA_POWER_UP: u32 = 3 << 8;
 
 /// PIPECONF / plane bits.
 pub const PIPECONF_ENABLE: u32 = 1 << 31;
 pub const DSPCNTR_ENABLE: u32 = 1 << 31;
 /// 32bpp no-alpha: bits 29:26 = 0b0110.
 pub const DSPCNTR_32BPP_NO_ALPHA: u32 = 6 << 26;
+/// Plane B control bits (DSPBCNTR).
+/// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4886-4899:
+///   DISPPLANE_GAMMA_ENABLE = 1 << 30
+///   DISPPLANE_SEL_PIPE_B = 1 << 24
+pub const DSPBCNTR_GAMMA_ENABLE: u32 = 1 << 30;
+pub const DISPPLANE_SEL_PIPE_B: u32 = 1 << 24;
 
 pub const REFCLK_KHZ: u32 = 96_000;
+
+/// DPLL p1 field encoding for Gen3 (non-Gen2).
+/// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4835-4844:
+/// For non-Gen2 (including 945GM/Gen3), DPLL p1 is encoded as one-hot in bits 23:16:
+///   DPLL_FPA01_P1_POST_DIV_MASK = 0x00ff0000 (bits 23:16)
+/// (1 << (p1 - 1)) << 16.
+/// The p1 value remains the numeric divisor in solver state; only its register field is one-hot.
+#[inline]
+fn encode_dpll_p1(p1: u32) -> u32 {
+    // p1 in 1..=8, one-hot encoding: bit position (p1-1) shifted to bits 23:16
+    (1 << (p1 - 1)) << 16
+}
+
+/// Aggregate M value for i9xx chips.
+/// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 114-115, 739-749:
+///   i9xx aggregate M is 5 * (m1 + 2) + (m2 + 2)
+/// The aggregate M must be in range 70..=120 inclusive for valid VCO.
+#[inline]
+fn aggregate_m(m1: u32, m2: u32) -> u32 {
+    5 * (m1 + 2) + (m2 + 2)
+}
+
+/// Validate aggregate M is in acceptable range (70..=120).
+#[inline]
+fn valid_aggregate_m(m: u32) -> bool {
+    (70..=120).contains(&m)
+}
+
+/// Validate candidate parameters (m1 > m2 for 945GM/Gen3 non-Pineview).
+#[inline]
+fn valid_candidate(m1: u32, m2: u32) -> bool {
+    let m = aggregate_m(m1, m2);
+    valid_aggregate_m(m) && m1 > m2
+}
 
 /// A computed DPLL/FP setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +139,10 @@ fn abs_diff(a: u32, b: u32) -> u32 {
 /// Limits (issue #28 / i915): n 1..=6, m1 10..=22, m2 5..=9, p1 1..=8,
 /// p = p1*p2 in 7..=98, vco 1_400_000..=2_800_000 kHz, dot 20_000..=400_000 kHz.
 /// LVDS p2 is 14 when dot <= 112_000 kHz else 7.
+///
+/// Additional constraints (Linux v2.6.39 intel_display.c lines 739-749, 773-799):
+///   i9xx aggregate M is 5 * (m1 + 2) + (m2 + 2) and must be 70..=120 inclusive.
+///   945GM/Gen3 (non-Pineview) requires m1 > m2.
 pub fn solve_pll(target_dot_khz: u32) -> Option<PllSetting> {
     if !(20_000..=400_000).contains(&target_dot_khz) {
         return None;
@@ -107,9 +157,12 @@ pub fn solve_pll(target_dot_khz: u32) -> Option<PllSetting> {
         while m1 <= 22 {
             let mut m2: u32 = 5;
             while m2 <= 9 {
-                let m = 5 * (m1 + 2) + (m2 + 2);
+                if !valid_candidate(m1, m2) {
+                    m2 += 1;
+                    continue;
+                }
                 // vco = refclk * m / (n + 2)
-                let vco_khz = (REFCLK_KHZ * m) / (n + 2);
+                let vco_khz = (REFCLK_KHZ * aggregate_m(m1, m2)) / (n + 2);
                 if (1_400_000..=2_800_000).contains(&vco_khz) {
                     let mut p1: u32 = 1;
                     while p1 <= 8 {
@@ -129,13 +182,13 @@ pub fn solve_pll(target_dot_khz: u32) -> Option<PllSetting> {
                             if better {
                                 best_err = err;
                                 let fp0 = (n << 16) | (m1 << 8) | m2;
-                                // DPLL: VCO enable, VGA mode disable, LVDS mode, p1 field,
+                                // DPLL: VCO enable, VGA mode disable, LVDS mode, p1 field (one-hot),
                                 // p2 select bit, refclk default.
+                                // p1 is one-hot encoded: (1 << (p1-1)) << 16 (Linux v2.6.39 intel_display.c:4835-4844).
                                 let p2_bit = if p2 == 7 { DPLL_P2_POST_DIVIDE_7 } else { 0 };
-                                // p1 stored directly in bits 21:16 (issue #28: 0x98020000 for p1=2).
                                 let dpll_base = DPLL_VGA_MODE_DIS
                                     | DPLL_MODE_LVDS
-                                    | (p1 << 16)
+                                    | encode_dpll_p1(p1)
                                     | p2_bit
                                     | DPLL_REFCLK_DEFAULT;
                                 best = Some(PllSetting {
@@ -308,8 +361,8 @@ impl Mmio for FakeMmio {
 }
 
 /// Build the modeset write sequence for pipe B (issue #28 / i915 order).
-/// Does NOT touch panel power sequencing (Gen3 has no PCH PP_CONTROL) and
-/// does NOT write backlight/SMC. Leaves the firmware's panel state alone.
+/// Panel sequencing is issue #7; live-state preservation/order is issue #8.
+/// Does NOT write backlight/SMC.
 pub fn modeset_pipe_b<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
@@ -347,7 +400,15 @@ pub fn modeset_pipe_b<M: Mmio>(
     // (wait vblank in real hw)
 
     // 5) plane enable + stride + base (DSPBADDR triggers flip/latch on Gen3).
-    mmio.write32(REG_DSPBCNTR, DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA);
+    // Plane B control: enable + 32bpp-no-alpha + gamma enable + pipe-B select.
+    // Linux v2.6.39 intel_display.c lines 4886-4899:
+    //   DISPPLANE_GAMMA_ENABLE = 1 << 30
+    //   DISPPLANE_SEL_PIPE_B = 1 << 24
+    // Combined: bit 31 (enable) | bits 30 (gamma) | bits 29:26 (32bpp-no-alpha=6) | bit 24 (pipe-B select)
+    // = 0xd900_0000
+    let plane_ctrl =
+        DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+    mmio.write32(REG_DSPBCNTR, plane_ctrl);
     mmio.write32(REG_DSPBSTRIDE, regs.dspstride_bytes);
     mmio.write32(REG_DSPBADDR, fb_phys);
 
@@ -382,11 +443,13 @@ mod tests {
         // DPLL off then on: VCO enable bit set on the on value only.
         assert_eq!(pll.dpll_vco_off & DPLL_VCO_ENABLE, 0);
         assert_ne!(pll.dpll & DPLL_VCO_ENABLE, 0);
-        // LVDS mode, VGA mode dis, p2=14 (bit 24 clear), p1-1 in bits 21:16.
+        // LVDS mode, VGA mode dis, p2=14 (bit 24 clear), p1 one-hot in bits 23:16.
         assert_eq!((pll.dpll >> 26) & 0x3, 2); // DPLLB_MODE_LVDS
         assert_ne!(pll.dpll & DPLL_VGA_MODE_DIS, 0);
         assert_eq!(pll.dpll & DPLL_P2_POST_DIVIDE_7, 0); // p2=14
-        assert_eq!(((pll.dpll >> 16) & 0x3f), pll.p1);
+        // p1=2 is one-hot encoded: (1 << (p1-1)) << 16 = 0x0002_0000
+        // Extracted from bits 23:16 using DPLL_FPA01_P1_POST_DIV_MASK = 0x00ff0000
+        assert_eq!(((pll.dpll >> 16) & 0xff), 2);
         // The exact value from the issue's worked example.
         assert_eq!(pll.dpll, 0x9802_0000);
         assert_eq!(pll.dpll_vco_off, 0x1802_0000);
@@ -445,9 +508,10 @@ mod tests {
         let dpll_on_i = mmio.write_index(REG_DPLL_B, 0x9802_0000).unwrap();
         let htotal_i = mmio.write_index(REG_HTOTAL_B, regs.htotal).unwrap();
         let pipeconf_i = mmio.write_index(REG_PIPEBCONF, PIPECONF_ENABLE).unwrap();
-        let plane_i = mmio
-            .write_index(REG_DSPBCNTR, DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA)
-            .unwrap();
+        // Plane B: enable + 32bpp-no-alpha + gamma enable + pipe-B select
+        let expected_plane =
+            DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+        let plane_i = mmio.write_index(REG_DSPBCNTR, expected_plane).unwrap();
         let stride_i = mmio
             .write_index(REG_DSPBSTRIDE, regs.dspstride_bytes)
             .unwrap();
@@ -472,5 +536,137 @@ mod tests {
             Some(((800 - 1) << 16) | (1280 - 1))
         );
         assert_eq!(mmio.last_write(REG_DSPBPOS), Some(0));
+    }
+
+    // --- Tests for issue #4 fixes ---
+
+    #[test]
+    fn lvds_power_up_constant_is_correct() {
+        // Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1462-1464:
+        //   LVDS_A0A2_CLKA_POWER_UP = (3 << 8)
+        assert_eq!(LVDS_A0A2_CLKA_POWER_UP, 3 << 8);
+        assert_eq!(LVDS_A0A2_CLKA_POWER_MASK, 3 << 8);
+        assert_eq!(LVDS_A0A2_CLKA_POWER_DOWN, 0);
+    }
+
+    #[test]
+    fn dpll_p1_encoding_one_hot() {
+        // Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4835-4844:
+        //   DPLL_FPA01_P1_POST_DIV_MASK = 0x00ff0000 (bits 23:16)
+        // One-hot encoding: p1=1 maps to bit 16, p1=8 maps to bit 23.
+        // Literal expected table derived from Linux v2.6.39:
+        const EXPECTED: [(u32, u32); 8] = [
+            (1, 0x0001_0000),
+            (2, 0x0002_0000),
+            (3, 0x0004_0000),
+            (4, 0x0008_0000),
+            (5, 0x0010_0000),
+            (6, 0x0020_0000),
+            (7, 0x0040_0000),
+            (8, 0x0080_0000),
+        ];
+        for &(p1, expected) in EXPECTED.iter() {
+            let encoded = encode_dpll_p1(p1);
+            assert_eq!(encoded, expected, "p1={}", p1);
+        }
+    }
+
+    #[test]
+    fn aggregate_m_boundaries() {
+        // Aggregate M must be 70..=120 inclusive.
+        // Valid boundaries
+        assert!(valid_aggregate_m(70));
+        assert!(valid_aggregate_m(120));
+        // Invalid boundaries
+        assert!(!valid_aggregate_m(69));
+        assert!(!valid_aggregate_m(121));
+    }
+
+    #[test]
+    fn candidate_validation_rejects_invalid_candidates() {
+        // Test aggregate-M-invalid candidate: m1=10, m2=5 => M=67 < 70
+        assert!(
+            !valid_candidate(10, 5),
+            "m1=10, m2=5 => M=67 < 70, should be rejected"
+        );
+
+        // Test aggregate-valid but m1 <= m2 candidate: m1=10, m2=10 => M=72, m1 not > m2
+        assert!(
+            !valid_candidate(10, 10),
+            "m1=10, m2=10 => M=72, m1 not > m2, should be rejected"
+        );
+
+        // Test valid candidate: m1=20, m2=6 => M=118, m1 > m2
+        assert!(
+            valid_candidate(20, 6),
+            "m1=20, m2=6 => M=118, valid candidate"
+        );
+    }
+
+    #[test]
+    fn solve_27mhz_rejects_invalid_candidates() {
+        // 27 MHz (27_000 kHz) solve should reject candidates with aggregate M outside 70..=120
+        // and select a valid candidate with aggregate M in range.
+        // Target: 27_000 kHz
+        // Expected: n=3, m1=20, m2=6, p1=6, p2=14
+        // Aggregate M = 5 * (20 + 2) + (6 + 2) = 118
+        // VCO = 96_000 * 118 / (3 + 2) = 2_265_600 kHz
+        // dot = 2_265_600 / (6 * 14) = 26_971.43... kHz
+        // error = |26_971 - 27_000| = 29 kHz
+        let pll = solve_pll(27_000).expect("27 MHz solution");
+        assert_eq!(pll.n, 3);
+        assert_eq!(pll.m1, 20);
+        assert_eq!(pll.m2, 6);
+        assert_eq!(pll.p1, 6);
+        assert_eq!(pll.p2, 14);
+        // Verify m1 > m2 constraint (945GM/Gen3 non-Pineview)
+        assert!(pll.m1 > pll.m2);
+        // Verify aggregate M is in valid range
+        let m = aggregate_m(pll.m1, pll.m2);
+        assert!(valid_aggregate_m(m));
+        assert_eq!(m, 118);
+        // Verify VCO and dot
+        assert_eq!(pll.vco_khz, 2_265_600);
+        assert_eq!(pll.dot_khz, 26_971);
+        assert_eq!(pll.fp0, (3 << 16) | (20 << 8) | 6);
+        // Verify the error is exactly 27 MHz ± 29 kHz
+        assert_eq!(pll.dot_khz.abs_diff(27_000), 29);
+    }
+
+    #[test]
+    fn plane_b_modeset_includes_gamma_and_pipe_select() {
+        // Execute modeset_pipe_b and verify actual MMIO write against literal value.
+        // Plane B control: enable + 32bpp-no-alpha + gamma enable + pipe-B select.
+        // Linux v2.6.39 intel_display.c lines 4886-4899:
+        //   DSPCNTR_ENABLE = 1 << 31
+        //   DSPCNTR_32BPP_NO_ALPHA = 6 << 26
+        //   DSPBCNTR_GAMMA_ENABLE = 1 << 30
+        //   DISPPLANE_SEL_PIPE_B = 1 << 24
+        // Combined: 0xd900_0000 (bits 31, 30, 29:26=6, 24)
+        let mut mmio = FakeMmio::new();
+        let mode = Mode::MODE_1280X800_60;
+        let fb = 0xC000_0000u32;
+        let _regs = modeset_pipe_b(&mut mmio, &mode, fb, 32).expect("modeset");
+
+        // Verify the actual DSPBCNTR write value against source-derived literal
+        let expected_plane_ctrl: u32 = 0xd900_0000;
+        assert_eq!(
+            mmio.last_write(REG_DSPBCNTR),
+            Some(expected_plane_ctrl),
+            "REG_DSPBCNTR should be 0xd900_0000 (enable + 32bpp + gamma + pipe-B)"
+        );
+
+        // Verify the value has correct bit composition
+        let plane_ctrl = mmio.last_write(REG_DSPBCNTR).unwrap();
+        assert!(plane_ctrl & DSPCNTR_ENABLE != 0, "enable bit set");
+        assert!(
+            plane_ctrl & DSPBCNTR_GAMMA_ENABLE != 0,
+            "gamma enable bit set"
+        );
+        assert!(
+            plane_ctrl & DISPPLANE_SEL_PIPE_B != 0,
+            "pipe-B select bit set"
+        );
+        assert_eq!((plane_ctrl >> 26) & 0xf, 0b0110, "32bpp-no-alpha bits");
     }
 }
