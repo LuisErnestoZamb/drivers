@@ -4,6 +4,14 @@
 //! behind the [`Mmio`] trait so the bring-up sequence can be proven against a
 //! fake register file (issue #28 M1). The kernel-side consumption pattern is
 //! the rev-pinned git dep decided in reemplazo#24.
+//!
+//! ## Modules
+//!
+//! - [`power`](crate::power): Panel power sequencing via PP_STATUS/PP_CONTROL
+//!   (GMCH internal sequencer, pre-PCH; Intel 945 datasheets §10.5.4.2-10.5.4.3)
+//! - [`edid`](crate::edid): EDID base-block parsing and LVDS panel-mode contract
+//! - [`probe`](crate::probe): Read-only probe of live pipe-B/plane-B state
+//! - [`transaction`](crate::transaction): Transactional modeset with rollback
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -11,12 +19,18 @@
 extern crate alloc;
 
 mod edid;
+mod power;
 mod probe;
 mod transaction;
 
 pub use edid::{
     EDID_BLOCK_LEN, EdidBase, EdidError, LvdsChannel, PanelMode, PanelModeError, PanelSync,
     SyncPolarity, channel_for_dot_khz, parse_base_block,
+};
+pub use power::{
+    PP_CONTROL_BACKLIGHT_ON, PP_CONTROL_UNLOCK_RETRY, PP_CONTROL_VDD_ON, PP_ON, PP_RUNNING,
+    PanelPowerState, PanelTiming, PowerError, PowerRequest, PowerSnapshot, REG_PP_CONTROL,
+    REG_PP_STATUS, is_panel_on, power_operation, read_power_state,
 };
 pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
