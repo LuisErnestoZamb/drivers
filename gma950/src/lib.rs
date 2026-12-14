@@ -10,6 +10,13 @@
 
 extern crate alloc;
 
+mod probe;
+
+pub use probe::{
+    DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
+    SourceSize, read_live_state, validate_framebuffer,
+};
+
 use alloc::vec::Vec;
 
 /// PCI identity (Intel 945GM/GME display function = GMA950).
