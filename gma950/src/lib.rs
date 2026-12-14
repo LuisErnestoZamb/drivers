@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod edid;
 mod probe;
+mod transaction;
 
 pub use edid::{
     EDID_BLOCK_LEN, EdidBase, EdidError, LvdsChannel, PanelMode, PanelModeError, PanelSync,
@@ -21,6 +22,7 @@ pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
     SourceSize, read_live_state, validate_framebuffer,
 };
+pub use transaction::{ModeSetResult, ModeSnapshot, RestoreError, RestoreStage};
 
 use alloc::vec::Vec;
 
