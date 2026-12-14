@@ -57,7 +57,10 @@ pub const DPLL_REFCLK_DEFAULT: u32 = 0 << 13; // 96 MHz default
 
 /// LVDS port bits.
 pub const LVDS_PORT_EN: u32 = 1 << 31;
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1448-1449:
+///   LVDS_PIPEB_SELECT = (1 << 30), LVDS_PIPE_MASK = (1 << 30)
 pub const LVDS_PIPE_B_SELECT: u32 = 1 << 30;
+pub const LVDS_PIPE_MASK: u32 = 1 << 30;
 /// LVDS A0-A2 + CLKA power bits (bits 9:8).
 /// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1462-1464:
 ///   LVDS_A0A2_CLKA_POWER_MASK = (3 << 8)
@@ -66,18 +69,69 @@ pub const LVDS_PIPE_B_SELECT: u32 = 1 << 30;
 pub const LVDS_A0A2_CLKA_POWER_MASK: u32 = 3 << 8;
 pub const LVDS_A0A2_CLKA_POWER_DOWN: u32 = 0 << 8;
 pub const LVDS_A0A2_CLKA_POWER_UP: u32 = 3 << 8;
+/// LVDS A3 pair (24-bit mode) power bits (7:6). The modeset never touches
+/// them: Linux v2.6.39 intel_display.c lines 4994-4996 deliberately leaves
+/// A3 to the firmware ("we need to look more thoroughly into how panels
+/// behave in the two modes").
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1470-1472:
+///   LVDS_A3_POWER_MASK = (3 << 6), LVDS_A3_POWER_UP = (3 << 6)
+pub const LVDS_A3_POWER_MASK: u32 = 3 << 6;
+pub const LVDS_A3_POWER_UP: u32 = 3 << 6;
+/// LVDS CLKB pair power bits (5:4). Powered only in dual-channel (p2 = 7)
+/// modesets; Linux v2.6.39 intel_display.c lines 4989-4992.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1477-1479:
+///   LVDS_CLKB_POWER_MASK = (3 << 4), LVDS_CLKB_POWER_UP = (3 << 4)
+pub const LVDS_CLKB_POWER_MASK: u32 = 3 << 4;
+pub const LVDS_CLKB_POWER_UP: u32 = 3 << 4;
+/// LVDS B0-B3 data-pair power bits (3:2). Powered only in dual-channel
+/// (p2 = 7) modesets; Linux v2.6.39 intel_display.c lines 4989-4992.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1485-1487:
+///   LVDS_B0B3_POWER_MASK = (3 << 2), LVDS_B0B3_POWER_UP = (3 << 2)
+pub const LVDS_B0B3_POWER_MASK: u32 = 3 << 2;
+pub const LVDS_B0B3_POWER_UP: u32 = 3 << 2;
+/// LVDS dither control (bit 25). Preserved by the modeset: the source only
+/// adjusts it on Gen >= 4 (Linux v2.6.39 intel_display.c lines 5000-5005),
+/// and the 945GM is Gen 3.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h line 1451:
+///   LVDS_ENABLE_DITHER = (1 << 25)
+pub const LVDS_ENABLE_DITHER: u32 = 1 << 25;
+/// LVDS sync-polarity bits. Preserved by the modeset: the source rewrites
+/// them only when the adjusted mode declares polarity flags (Linux v2.6.39
+/// intel_display.c lines 5006-5020), and polarity discovery is a separate
+/// issue in this crate.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1453-1454:
+///   LVDS_VSYNC_POLARITY = (1 << 21), LVDS_HSYNC_POLARITY = (1 << 20)
+pub const LVDS_VSYNC_POLARITY: u32 = 1 << 21;
+pub const LVDS_HSYNC_POLARITY: u32 = 1 << 20;
+/// LVDS border enable (bit 15). Preserved by the modeset: the source ORs
+/// `dev_priv->lvds_border_bits`, which is panel-fitter state this crate does
+/// not own (Linux v2.6.39 intel_display.c line 4973).
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h line 1457:
+///   LVDS_BORDER_ENABLE = (1 << 15)
+pub const LVDS_BORDER_ENABLE: u32 = 1 << 15;
 
 /// PIPECONF / plane bits.
 pub const PIPECONF_ENABLE: u32 = 1 << 31;
+/// PIPECONF interlace field (bits 23:21). Progressive modesets clear it.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 2279-2281:
+///   PIPECONF_PROGRESSIVE = (0 << 21)
+///   PIPECONF_INTERLACE_W_FIELD_INDICATION = (6 << 21)
+pub const PIPECONF_INTERLACE_W_FIELD_INDICATION: u32 = 6 << 21;
 pub const DSPCNTR_ENABLE: u32 = 1 << 31;
 /// 32bpp no-alpha: bits 29:26 = 0b0110.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h line 2557:
+///   DISPPLANE_32BPP_NO_ALPHA = (0x6 << 26)
 pub const DSPCNTR_32BPP_NO_ALPHA: u32 = 6 << 26;
 /// Plane B control bits (DSPBCNTR).
-/// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4886-4899:
+/// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4890-4899:
 ///   DISPPLANE_GAMMA_ENABLE = 1 << 30
 ///   DISPPLANE_SEL_PIPE_B = 1 << 24
 pub const DSPBCNTR_GAMMA_ENABLE: u32 = 1 << 30;
 pub const DISPPLANE_SEL_PIPE_B: u32 = 1 << 24;
+/// Trickle-feed disable (bit 14). intel_pipe_set_base ORs it unconditionally
+/// for every generation (Linux v2.6.39 intel_display.c line 2185); the
+/// i915_reg.h definition carries a historical "Ironlake" comment (line 2572).
+pub const DISPPLANE_TRICKLE_FEED_DISABLE: u32 = 1 << 14;
 
 pub const REFCLK_KHZ: u32 = 96_000;
 
@@ -360,9 +414,68 @@ impl Mmio for FakeMmio {
     }
 }
 
-/// Build the modeset write sequence for pipe B (issue #28 / i915 order).
-/// Panel sequencing is issue #7; live-state preservation/order is issue #8.
-/// Does NOT write backlight/SMC.
+/// Compose the LVDS port value for a modeset from the live register value.
+///
+/// Linux v2.6.39 `intel_display.c` lines 4962-5022: the live LVDS value is
+/// read and only port enable, A0-A2/CLKA pair power, pipe selection and the
+/// p2-dependent B0-B3/CLKB pair power are adjusted. Border, A3 (24-bit mode),
+/// dither and the sync-polarity bits are left exactly as the firmware set
+/// them: the source ORs `lvds_border_bits` (panel-fitter state, line 4973),
+/// deliberately does not touch A3 (lines 4994-4996), adjusts dither only on
+/// Gen >= 4 (lines 5000-5005) and rewrites polarity only when the adjusted
+/// mode declares flags (lines 5006-5020). Panel EDID/polarity discovery is a
+/// separate issue in this crate, so no value is invented for those fields.
+fn compose_lvds(live: u32, p2: u32) -> u32 {
+    let mut lvds = live;
+    // Line 4964: temp |= LVDS_PORT_EN | LVDS_A0A2_CLKA_POWER_UP.
+    lvds |= LVDS_PORT_EN | LVDS_A0A2_CLKA_POWER_UP;
+    // Lines 4966-4971: pipe 1 selects pipe B (this crate is pipe-B-only).
+    lvds |= LVDS_PIPE_B_SELECT;
+    // Line 4973: temp |= dev_priv->lvds_border_bits — no panel-fitter state
+    // exists here, the OR is a no-op and the live border bit survives.
+    // Lines 4989-4992: B0-B3/CLKB pair power follows the solved p2
+    // (7 = dual channel powers both pairs up, 14 = single channel clears
+    // them); every other value takes the source's else branch.
+    if p2 == 7 {
+        lvds |= LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP;
+    } else {
+        lvds &= !(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
+    }
+    lvds
+}
+
+/// Build the modeset write sequence for pipe B, following Linux v2.6.39
+/// `intel_display.c` `intel_crtc_mode_set()` (issue #8 — the register-write
+/// order below is the source's order, not an invention):
+///
+/// 1. `FP0_B`, then `DPLL_B` with the VCO disabled (lines 4932-4933).
+/// 2. `LVDS` read-modify-write — "The LVDS pin pair needs to be on before
+///    the DPLLs are enabled" (lines 4957-5022); only port enable, A0-A2/CLKA
+///    power, pipe select and the p2-dependent B0-B3/CLKB pair power change,
+///    everything else is preserved from the live value (`compose_lvds`).
+/// 3. `DPLL_B` VCO enable (line 5045) plus the Gen < 4 pixel-multiplier
+///    stability re-write of the same value (lines 5062-5068); the 945GM is
+///    Gen 3 and takes the re-write branch.
+/// 4. `FP1_B` = FP0 — no reduced clock is programmed, so the source's
+///    low-frequency else branch writes the full fp to FP1 (lines 5071-5082).
+/// 5. Pipe timing registers `HTOTAL_B`..`VSYNC_B` (lines 5099-5117).
+/// 6. `DSPBSIZE`/`DSPBPOS` before `PIPESRC` (non-PCH order, lines 5122-5129).
+/// 7. `PIPEBCONF` read-modify-write — the source seeds it from the live
+///    register (line 4887) and clears the interlace field for progressive
+///    modes (lines 5098-5106, write at 5142); `intel_enable_pipe` then sets
+///    the enable bit by RMW, skipping the write when it is already set
+///    (lines 1495-1522, called at line 5145).
+/// 8. `DSPBCNTR` in the source's three phases: a fresh gamma + pipe-B select
+///    control word without the enable bit (lines 4890-4899, write at 5155),
+///    `intel_enable_plane`'s RMW of the enable bit (lines 1571-1585, called
+///    at line 5158), then `intel_pipe_set_base`'s RMW of the live value that
+///    selects the pixel format and stops trickle feed (lines 2155-2187).
+/// 9. `DSPBSTRIDE` then `DSPBADDR` (lines 2194, 2200) — the base write
+///    latches the plane on Gen3.
+///
+/// Panel power sequencing is issue #7; backlight/SMC is not written. The
+/// source's `udelay`/`POSTING_READ`/vblank waits are timing concerns owned by
+/// the real MMIO layer, not this wire logic.
 pub fn modeset_pipe_b<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
@@ -372,43 +485,68 @@ pub fn modeset_pipe_b<M: Mmio>(
     let pll = solve_pll(mode.dot_khz)?;
     let regs = encode_mode(mode, bpp)?;
 
-    // 1) LVDS port enable before DPLL (i915 order): PORT_EN | PIPE_B select | power up.
-    let lvds = LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP;
-    mmio.write32(REG_LVDS, lvds);
-
-    // 2) FP then DPLL (VCO off) -> (VCO on).
+    // 1) FP0, then DPLL with the VCO disabled (lines 4932-4933).
     mmio.write32(REG_FP0_B, pll.fp0);
-    mmio.write32(REG_FP1_B, pll.fp0);
     mmio.write32(REG_DPLL_B, pll.dpll_vco_off);
-    // (udelay(150) in real hw; no-op in harness)
-    mmio.write32(REG_DPLL_B, pll.dpll);
-    // (udelay(150) in real hw)
 
-    // 3) pipe timings + PIPESRC.
+    // 2) LVDS read-modify-write, before the DPLL is enabled (lines 4957-5022).
+    let lvds_live = mmio.read32(REG_LVDS);
+    mmio.write32(REG_LVDS, compose_lvds(lvds_live, pll.p2));
+
+    // 3) DPLL VCO enable (line 5045), then the Gen < 4 pixel-multiplier
+    //    stability re-write of the same value (lines 5062-5068).
+    mmio.write32(REG_DPLL_B, pll.dpll);
+    mmio.write32(REG_DPLL_B, pll.dpll);
+
+    // 4) FP1 = FP0 (no reduced clock; lines 5071-5082).
+    mmio.write32(REG_FP1_B, pll.fp0);
+
+    // 5) Pipe timings (lines 5099-5117).
     mmio.write32(REG_HTOTAL_B, regs.htotal);
     mmio.write32(REG_HBLANK_B, regs.hblank);
     mmio.write32(REG_HSYNC_B, regs.hsync);
     mmio.write32(REG_VTOTAL_B, regs.vtotal);
     mmio.write32(REG_VBLANK_B, regs.vblank);
     mmio.write32(REG_VSYNC_B, regs.vsync);
-    mmio.write32(REG_PIPEBSRC, regs.pipesrc);
 
-    // 4) plane size/pos then pipeconf enable.
+    // 6) DSPSIZE/DSPPOS before PIPESRC on non-PCH (lines 5122-5129).
     mmio.write32(REG_DSPBSIZE, regs.dspsize);
     mmio.write32(REG_DSPBPOS, 0);
-    mmio.write32(REG_PIPEBCONF, PIPECONF_ENABLE);
-    // (wait vblank in real hw)
+    mmio.write32(REG_PIPEBSRC, regs.pipesrc);
 
-    // 5) plane enable + stride + base (DSPBADDR triggers flip/latch on Gen3).
-    // Plane B control: enable + 32bpp-no-alpha + gamma enable + pipe-B select.
-    // Linux v2.6.39 intel_display.c lines 4886-4899:
-    //   DISPPLANE_GAMMA_ENABLE = 1 << 30
-    //   DISPPLANE_SEL_PIPE_B = 1 << 24
-    // Combined: bit 31 (enable) | bits 30 (gamma) | bits 29:26 (32bpp-no-alpha=6) | bit 24 (pipe-B select)
-    // = 0xd900_0000
-    let plane_ctrl =
-        DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
-    mmio.write32(REG_DSPBCNTR, plane_ctrl);
+    // 7) PIPECONF read-modify-write: seed from the live register (line 4887),
+    //    clear the interlace field for the progressive modes this crate
+    //    encodes (lines 5098-5106, write at 5142). Every other bit — BPC,
+    //    gamma, dither, double-wide — survives untouched.
+    let pipeconf = mmio.read32(REG_PIPEBCONF) & !PIPECONF_INTERLACE_W_FIELD_INDICATION;
+    mmio.write32(REG_PIPEBCONF, pipeconf);
+    // intel_enable_pipe (lines 1495-1522, called at 5145): re-read and set
+    // the enable bit only when it is clear.
+    let pipeconf_live = mmio.read32(REG_PIPEBCONF);
+    if pipeconf_live & PIPECONF_ENABLE == 0 {
+        mmio.write32(REG_PIPEBCONF, pipeconf_live | PIPECONF_ENABLE);
+    }
+
+    // 8) DSPBCNTR phase 1 (lines 4890-4899, write at 5155): fresh gamma +
+    //    pipe-B select, deliberately without the enable bit — the source
+    //    enables the plane afterwards by RMW. The pixel-format field comes
+    //    later, from the base update.
+    mmio.write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B);
+    // Phase 2 — intel_enable_plane (lines 1571-1585, called at 5158): RMW of
+    // the enable bit, skipped when already set.
+    let dspcntr_live = mmio.read32(REG_DSPBCNTR);
+    if dspcntr_live & DSPCNTR_ENABLE == 0 {
+        mmio.write32(REG_DSPBCNTR, dspcntr_live | DSPCNTR_ENABLE);
+    }
+    // Phase 3 — intel_pipe_set_base (lines 2155-2187): read-modify-write the
+    // live value to select the pixel format and stop trickle feed; unrelated
+    // live bits survive both RMWs.
+    let dspcntr_base =
+        mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA | DISPPLANE_TRICKLE_FEED_DISABLE;
+    mmio.write32(REG_DSPBCNTR, dspcntr_base);
+
+    // 9) Stride then base (lines 2194, 2200); DSPBADDR latches the plane on
+    //    Gen3.
     mmio.write32(REG_DSPBSTRIDE, regs.dspstride_bytes);
     mmio.write32(REG_DSPBADDR, fb_phys);
 
@@ -491,40 +629,106 @@ mod tests {
     #[test]
     fn modeset_sequence_order_and_values() {
         let mut mmio = FakeMmio::new();
+        // Seed live firmware state so a blind full-register write (the issue
+        // #8 bug) cannot satisfy this test: the LVDS write must be the
+        // read-modify-write composition of this value and the PIPECONF writes
+        // must preserve it.
+        // LVDS: border + A3 (24-bit) + dither + both polarity bits, port
+        // off, pipe pairs down.
+        let lvds_seed = LVDS_BORDER_ENABLE
+            | LVDS_A3_POWER_UP
+            | LVDS_ENABLE_DITHER
+            | LVDS_VSYNC_POLARITY
+            | LVDS_HSYNC_POLARITY;
+        mmio.set_read(REG_LVDS, lvds_seed);
+        // PIPECONF: gamma + dither enabled + dither type ST1, pipe disabled.
+        let pipeconf_seed: u32 = (1 << 24) | (1 << 4) | (1 << 2);
+        mmio.set_read(REG_PIPEBCONF, pipeconf_seed);
+
         let mode = Mode::MODE_1280X800_60;
         let fb = 0xC000_0000u32;
         let regs = modeset_pipe_b(&mut mmio, &mode, fb, 32).expect("modeset");
 
-        // Order per issue #28: LVDS before DPLL; FP before DPLL; DPLL off then on;
-        // timings before PIPECONF enable; plane enable/stride/addr after PIPECONF.
-        let lvds_i = mmio
-            .write_index(
-                REG_LVDS,
-                LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP,
-            )
-            .unwrap();
+        // 1280x800@60 solves p2 = 14: the LVDS write must be the seeded state
+        // plus port enable / A0-A2 power / pipe-B select and minus the
+        // dual-channel pair power — a blind constant never matches.
+        let expected_lvds = compose_lvds(lvds_seed, 14);
+        assert_ne!(expected_lvds, lvds_seed, "p2=14 must change the value");
+        let lvds_i = mmio.write_index(REG_LVDS, expected_lvds).unwrap();
         let fp0_i = mmio.write_index(REG_FP0_B, 0x0002_0D07).unwrap();
         let dpll_off_i = mmio.write_index(REG_DPLL_B, 0x1802_0000).unwrap();
         let dpll_on_i = mmio.write_index(REG_DPLL_B, 0x9802_0000).unwrap();
+        let dpll_on2_i = dpll_on_i
+            + 1
+            + mmio.writes[dpll_on_i + 1..]
+                .iter()
+                .position(|w| w.reg == REG_DPLL_B && w.value == 0x9802_0000)
+                .expect("second DPLL-on write (Gen<4 pixel-multiplier re-write)");
+        let fp1_i = mmio.write_index(REG_FP1_B, 0x0002_0D07).unwrap();
         let htotal_i = mmio.write_index(REG_HTOTAL_B, regs.htotal).unwrap();
-        let pipeconf_i = mmio.write_index(REG_PIPEBCONF, PIPECONF_ENABLE).unwrap();
-        // Plane B: enable + 32bpp-no-alpha + gamma enable + pipe-B select
-        let expected_plane =
-            DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
-        let plane_i = mmio.write_index(REG_DSPBCNTR, expected_plane).unwrap();
+        let dspsize_i = mmio.write_index(REG_DSPBSIZE, regs.dspsize).unwrap();
+        let pipesrc_i = mmio.write_index(REG_PIPEBSRC, regs.pipesrc).unwrap();
+        let pipeconf_i = mmio.write_index(REG_PIPEBCONF, pipeconf_seed).unwrap();
+        let pipeconf_en_i = mmio
+            .write_index(REG_PIPEBCONF, pipeconf_seed | PIPECONF_ENABLE)
+            .unwrap();
+        // Plane control phases: fresh control word (no enable, no pixel
+        // format), then enable, then pixel format + trickle feed.
+        let dspcntr_fresh = DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+        let dspcntr_fresh_i = mmio.write_index(REG_DSPBCNTR, dspcntr_fresh).unwrap();
+        let dspcntr_en_i = mmio
+            .write_index(REG_DSPBCNTR, dspcntr_fresh | DSPCNTR_ENABLE)
+            .unwrap();
+        let dspcntr_pixfmt_i = mmio
+            .write_index(
+                REG_DSPBCNTR,
+                dspcntr_fresh
+                    | DSPCNTR_ENABLE
+                    | DSPCNTR_32BPP_NO_ALPHA
+                    | DISPPLANE_TRICKLE_FEED_DISABLE,
+            )
+            .unwrap();
         let stride_i = mmio
             .write_index(REG_DSPBSTRIDE, regs.dspstride_bytes)
             .unwrap();
         let addr_i = mmio.write_index(REG_DSPBADDR, fb).unwrap();
 
-        assert!(lvds_i < dpll_off_i, "LVDS before DPLL");
-        assert!(fp0_i < dpll_off_i, "FP before DPLL off");
-        assert!(dpll_off_i < dpll_on_i, "DPLL off before on");
-        assert!(dpll_on_i < htotal_i, "DPLL on before timings");
-        assert!(htotal_i < pipeconf_i, "timings before PIPECONF enable");
-        assert!(pipeconf_i < plane_i, "PIPECONF before plane enable");
-        assert!(plane_i < stride_i, "plane enable before stride");
-        assert!(stride_i < addr_i, "stride before addr");
+        // Linux v2.6.39 intel_display.c: FP0 + DPLL-off (4932-4933), LVDS
+        // RMW (4957-5022), DPLL VCO on + Gen<4 re-write (5045, 5062-5068),
+        // FP1 (5080), timings (5099-5117), DSPSIZE/POS then PIPESRC
+        // (5122-5129), PIPECONF + enable (5142-5145), DSPCNTR phases
+        // (5155-5158, 2155-2187), stride then base (2194, 2200).
+        assert!(fp0_i < dpll_off_i, "FP0 before DPLL off");
+        assert!(dpll_off_i < lvds_i, "DPLL off before LVDS");
+        assert!(lvds_i < dpll_on_i, "LVDS before DPLL VCO enable");
+        assert!(dpll_on_i < dpll_on2_i, "Gen<4 pixel-multiplier re-write");
+        assert!(dpll_on2_i < fp1_i, "FP1 after DPLL");
+        assert!(fp1_i < htotal_i, "FP1 before timings");
+        assert!(htotal_i < dspsize_i, "timings before DSPSIZE");
+        assert!(dspsize_i < pipesrc_i, "DSPSIZE/DSPPOS before PIPESRC");
+        assert!(pipesrc_i < pipeconf_i, "PIPESRC before PIPECONF");
+        assert!(pipeconf_i < pipeconf_en_i, "PIPECONF before its enable");
+        assert!(pipeconf_en_i < dspcntr_fresh_i, "pipe on before plane");
+        assert!(
+            dspcntr_fresh_i < dspcntr_en_i,
+            "fresh control before enable"
+        );
+        assert!(
+            dspcntr_en_i < dspcntr_pixfmt_i,
+            "enable before pixel format"
+        );
+        assert!(dspcntr_pixfmt_i < stride_i, "plane control before stride");
+        assert!(stride_i < addr_i, "stride before base");
+
+        // Exactly one DPLL-off write and two identical DPLL-on writes
+        // (VCO enable + Gen < 4 pixel-multiplier stability re-write).
+        let dpll_writes: Vec<u32> = mmio
+            .writes
+            .iter()
+            .filter(|w| w.reg == REG_DPLL_B)
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(dpll_writes, [0x1802_0000, 0x9802_0000, 0x9802_0000]);
 
         // sanity: key register values
         assert_eq!(
@@ -536,6 +740,13 @@ mod tests {
             Some(((800 - 1) << 16) | (1280 - 1))
         );
         assert_eq!(mmio.last_write(REG_DSPBPOS), Some(0));
+        // The written stateful values are the RMW compositions, never blind
+        // constants: seeded unrelated bits survive, required bits change.
+        assert_eq!(mmio.last_write(REG_LVDS), Some(expected_lvds));
+        assert_eq!(
+            mmio.last_write(REG_PIPEBCONF),
+            Some(pipeconf_seed | PIPECONF_ENABLE)
+        );
     }
 
     // --- Tests for issue #4 fixes ---
@@ -635,25 +846,29 @@ mod tests {
 
     #[test]
     fn plane_b_modeset_includes_gamma_and_pipe_select() {
-        // Execute modeset_pipe_b and verify actual MMIO write against literal value.
-        // Plane B control: enable + 32bpp-no-alpha + gamma enable + pipe-B select.
-        // Linux v2.6.39 intel_display.c lines 4886-4899:
+        // Execute modeset_pipe_b and verify the final DSPBCNTR write against
+        // the source-derived literal: enable (31) + gamma (30) +
+        // 32bpp-no-alpha (29:26 = 6) + pipe-B select (24) + trickle-feed
+        // disable (14) = 0xd900_4000. The enable bit arrives via
+        // intel_enable_plane's RMW and the pixel format via
+        // intel_pipe_set_base's RMW (issue #8).
+        // Linux v2.6.39 intel_display.c / i915_reg.h:
         //   DSPCNTR_ENABLE = 1 << 31
         //   DSPCNTR_32BPP_NO_ALPHA = 6 << 26
         //   DSPBCNTR_GAMMA_ENABLE = 1 << 30
         //   DISPPLANE_SEL_PIPE_B = 1 << 24
-        // Combined: 0xd900_0000 (bits 31, 30, 29:26=6, 24)
+        //   DISPPLANE_TRICKLE_FEED_DISABLE = 1 << 14
         let mut mmio = FakeMmio::new();
         let mode = Mode::MODE_1280X800_60;
         let fb = 0xC000_0000u32;
         let _regs = modeset_pipe_b(&mut mmio, &mode, fb, 32).expect("modeset");
 
         // Verify the actual DSPBCNTR write value against source-derived literal
-        let expected_plane_ctrl: u32 = 0xd900_0000;
+        let expected_plane_ctrl: u32 = 0xd900_4000;
         assert_eq!(
             mmio.last_write(REG_DSPBCNTR),
             Some(expected_plane_ctrl),
-            "REG_DSPBCNTR should be 0xd900_0000 (enable + 32bpp + gamma + pipe-B)"
+            "REG_DSPBCNTR should be 0xd900_4000 (enable + 32bpp + gamma + pipe-B + trickle feed)"
         );
 
         // Verify the value has correct bit composition
@@ -668,5 +883,175 @@ mod tests {
             "pipe-B select bit set"
         );
         assert_eq!((plane_ctrl >> 26) & 0xf, 0b0110, "32bpp-no-alpha bits");
+        assert_ne!(
+            plane_ctrl & DISPPLANE_TRICKLE_FEED_DISABLE,
+            0,
+            "trickle feed disabled"
+        );
+    }
+
+    // --- Tests for issue #8 (live LVDS/PIPECONF/DSPCNTR preservation) ---
+
+    #[test]
+    fn lvds_rmw_preserves_firmware_state_single_channel() {
+        // Firmware-style live value: port disabled, dual-channel pairs
+        // powered, 24-bit (A3) mode, dither, border, both polarity bits.
+        // 1280x800@60 solves p2 = 14 (single channel), so the modeset must
+        // clear B0-B3/CLKB and preserve every bit it does not own.
+        let seed = LVDS_ENABLE_DITHER
+            | LVDS_VSYNC_POLARITY
+            | LVDS_HSYNC_POLARITY
+            | LVDS_BORDER_ENABLE
+            | LVDS_A3_POWER_UP
+            | LVDS_CLKB_POWER_UP
+            | LVDS_B0B3_POWER_UP;
+        assert_eq!(solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap().p2, 14);
+
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_LVDS, seed);
+        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+
+        let written = mmio.last_write(REG_LVDS).expect("LVDS written");
+        // Required bits change: port on, pipe B, A0-A2/CLKA powered,
+        // dual-channel pairs cleared (p2 = 14).
+        assert_ne!(written & LVDS_PORT_EN, 0);
+        assert_eq!(written & LVDS_PIPE_MASK, LVDS_PIPE_B_SELECT);
+        assert_eq!(written & LVDS_A0A2_CLKA_POWER_MASK, LVDS_A0A2_CLKA_POWER_UP);
+        assert_eq!(written & LVDS_B0B3_POWER_MASK, 0, "p2=14 clears B0-B3");
+        assert_eq!(written & LVDS_CLKB_POWER_MASK, 0, "p2=14 clears CLKB");
+        // Unrelated firmware bits survive bit-exact.
+        let untouched = LVDS_ENABLE_DITHER
+            | LVDS_VSYNC_POLARITY
+            | LVDS_HSYNC_POLARITY
+            | LVDS_BORDER_ENABLE
+            | LVDS_A3_POWER_MASK;
+        assert_eq!(written & untouched, seed & untouched);
+        // ...and the whole value is exactly the RMW composition: the seeded
+        // dual-channel pair power is cleared because p2 = 14.
+        assert_eq!(
+            written,
+            (seed | LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP)
+                & !(LVDS_B0B3_POWER_MASK | LVDS_CLKB_POWER_MASK)
+        );
+        // The DPLL follows the solved p2: divide-by-7 bit clear.
+        let dpll = mmio.last_write(REG_DPLL_B).expect("DPLL written");
+        assert_eq!(dpll & DPLL_P2_POST_DIVIDE_7, 0, "p2=14 DPLL bit");
+    }
+
+    #[test]
+    fn lvds_rmw_powers_dual_channel_pairs_for_p2_7() {
+        // A dot clock above 112 MHz solves p2 = 7 (dual channel): the modeset
+        // must power up B0-B3 and CLKB on top of the preserved state.
+        let mode = Mode {
+            dot_khz: 150_000,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(solve_pll(mode.dot_khz).unwrap().p2, 7);
+
+        let seed = LVDS_BORDER_ENABLE | LVDS_A3_POWER_UP;
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_LVDS, seed);
+        modeset_pipe_b(&mut mmio, &mode, 0xC000_0000, 32).expect("modeset");
+
+        let written = mmio.last_write(REG_LVDS).expect("LVDS written");
+        assert_eq!(
+            written & (LVDS_B0B3_POWER_MASK | LVDS_CLKB_POWER_MASK),
+            LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP,
+            "p2=7 powers up B0-B3 and CLKB"
+        );
+        assert_eq!(
+            written & (LVDS_BORDER_ENABLE | LVDS_A3_POWER_MASK),
+            seed,
+            "border and A3 bits survive"
+        );
+        // The DPLL follows the solved p2: divide-by-7 bit set.
+        let dpll = mmio.last_write(REG_DPLL_B).expect("DPLL written");
+        assert_ne!(dpll & DPLL_P2_POST_DIVIDE_7, 0, "p2=7 DPLL bit");
+    }
+
+    #[test]
+    fn compose_lvds_preserves_every_unadjusted_bit() {
+        // The modeset adjusts exactly: port enable (31), pipe select (30),
+        // A0-A2/CLKA (9:8), CLKB (5:4), B0-B3 (3:2). Every other bit of the
+        // live value must survive both p2 variants.
+        let adjusted = LVDS_PORT_EN
+            | LVDS_PIPE_MASK
+            | LVDS_A0A2_CLKA_POWER_MASK
+            | LVDS_CLKB_POWER_MASK
+            | LVDS_B0B3_POWER_MASK;
+        for live in [0u32, u32::MAX, 0x1234_5678, 0x8C20_8BC0] {
+            for p2 in [7u32, 14] {
+                let out = compose_lvds(live, p2);
+                assert_eq!(out & !adjusted, live & !adjusted, "live={live:#x} p2={p2}");
+                assert_ne!(out & LVDS_PORT_EN, 0);
+                assert_eq!(out & LVDS_PIPE_MASK, LVDS_PIPE_B_SELECT);
+                assert_eq!(out & LVDS_A0A2_CLKA_POWER_MASK, LVDS_A0A2_CLKA_POWER_UP);
+            }
+        }
+    }
+
+    #[test]
+    fn pipeconf_rmw_preserves_live_state() {
+        // Live firmware state: gamma, dither enabled with type ST1, pipe
+        // disabled, progressive. The modeset writes the live value back
+        // (interlace field cleared — progressive) and then sets the enable
+        // bit with a second read-modify-write (intel_enable_pipe); nothing
+        // else may change.
+        let seed: u32 = (1 << 24) | (1 << 4) | (1 << 2);
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_PIPEBCONF, seed);
+        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+        let pipeconf_writes: Vec<u32> = mmio
+            .writes
+            .iter()
+            .filter(|w| w.reg == REG_PIPEBCONF)
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(pipeconf_writes, [seed, seed | PIPECONF_ENABLE]);
+
+        // Interlace-seeded live value: the progressive modeset clears the
+        // interlace field (6 << 21) and preserves everything else.
+        let seed_interlaced = seed | PIPECONF_INTERLACE_W_FIELD_INDICATION;
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_PIPEBCONF, seed_interlaced);
+        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+        let pipeconf_writes: Vec<u32> = mmio
+            .writes
+            .iter()
+            .filter(|w| w.reg == REG_PIPEBCONF)
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(
+            pipeconf_writes,
+            [seed, seed | PIPECONF_ENABLE],
+            "interlace field cleared, all other live bits preserved"
+        );
+    }
+
+    #[test]
+    fn plane_control_fresh_then_enable_then_pixfmt_rmw() {
+        // DSPBCNTR follows the source's three phases: a fresh gamma+pipe-B
+        // control word without the enable bit (intel_crtc_mode_set), the
+        // enable bit RMW (intel_enable_plane), then the intel_pipe_set_base
+        // RMW that adds the pixel format and trickle-feed disable to the
+        // live value. No phase may collapse into one blind write.
+        let mut mmio = FakeMmio::new();
+        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+
+        let dspcntr_writes: Vec<u32> = mmio
+            .writes
+            .iter()
+            .filter(|w| w.reg == REG_DSPBCNTR)
+            .map(|w| w.value)
+            .collect();
+        let fresh = DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+        assert_eq!(
+            dspcntr_writes,
+            [
+                fresh,
+                fresh | DSPCNTR_ENABLE,
+                fresh | DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DISPPLANE_TRICKLE_FEED_DISABLE,
+            ]
+        );
     }
 }
