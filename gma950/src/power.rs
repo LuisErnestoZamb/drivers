@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn pp_status_register_offset_is_0x61204() {
+    fn pp_status_register_offset_is_0x61200() {
         // Verify the register offsets match the 945 datasheets
         assert_eq!(REG_PP_STATUS, 0x61200);
         assert_eq!(REG_PP_CONTROL, 0x61204);
