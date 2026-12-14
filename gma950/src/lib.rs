@@ -10,14 +10,27 @@
 
 extern crate alloc;
 
+mod edid;
 mod probe;
 
+pub use edid::{
+    EDID_BLOCK_LEN, EdidBase, EdidError, LvdsChannel, PanelMode, PanelModeError, PanelSync,
+    SyncPolarity, channel_for_dot_khz, parse_base_block,
+};
 pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
     SourceSize, read_live_state, validate_framebuffer,
 };
 
 use alloc::vec::Vec;
+
+/// LVDS single-channel pixel-rate ceiling (945 datasheet §10.5.4.2.2: each
+/// channel's transmit clock ranges 25–112 MHz; single-channel pixel rate =
+/// channel clock).
+pub const LVDS_SINGLE_CHANNEL_MAX_DOT_KHZ: u32 = 112_000;
+/// LVDS dual-channel pixel-rate ceiling (945 datasheet §10.5.4.2.2: "The
+/// maximum pixel rate is increased to 224 MP/s").
+pub const LVDS_DUAL_CHANNEL_MAX_DOT_KHZ: u32 = 224_000;
 
 /// PCI identity (Intel 945GM/GME display function = GMA950).
 pub const VENDOR_INTEL: u16 = 0x8086;
@@ -293,8 +306,16 @@ pub struct Mode {
 }
 
 impl Mode {
-    /// 1280x800@60 (MacBook2,1 panel), VESA-like timings per issue #28.
-    /// dot clock 71.885 MHz target -> 72.000 MHz achievable (PLL).
+    /// Reference 1280x800@60 timing used by the host tests and modeset
+    /// examples (issue #28's VESA-like worked example; 71.885 MHz target →
+    /// 72.000 MHz achievable via the PLL).
+    ///
+    /// NOT an EDID- or platform-verified panel mode: the authoritative
+    /// MacBook2,1 panel descriptor (timing, polarity, channel mode) is only
+    /// pinned from a real hardware EDID readback (issue #5, reemplazo#28),
+    /// derived through [`crate::parse_base_block`] /
+    /// [`crate::EdidBase::panel_mode`]. Nothing in this crate treats
+    /// 1280x800 as universally valid.
     pub const MODE_1280X800_60: Self = Self {
         hdisplay: 1280,
         hsync_start: 1300, // hdisplay + front porch 20
