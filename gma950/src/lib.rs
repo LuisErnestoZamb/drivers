@@ -301,9 +301,66 @@ impl Mode {
     };
 }
 
+/// Largest value storable in a Gen3 pipe-timing register field.
+///
+/// The pipe-timing registers (HTOTAL/HBLANK/HSYNC/VTOTAL/VBLANK/VSYNC) pack
+/// two 13-bit fields, each holding `value - 1` (write packing per Linux
+/// v2.6.39 `intel_display.c` lines 5099-5117; the 13-bit field width is the
+/// Gen3 pipe-timing field width stated by issue #3, corroborated inside the
+/// same register family by the v2.6.39 `i915_reg.h` TV timing masks —
+/// `TV_HSYNC_END_MASK 0x1fff0000` / `TV_HTOTAL_MASK 0x00001fff`, lines
+/// 1786-1789). So the largest representable value is 0x1FFF + 1 = 8192, and
+/// 8193 is the first value a mask would silently truncate.
+pub const MAX_TIMING_VALUE: u32 = 0x2000;
+
+/// Largest dimension storable in the Gen3 PIPESRC/DSPSIZE fields.
+///
+/// PIPESRC and DSPSIZE pack two 12-bit fields holding `value - 1`: Linux
+/// i915 reads PIPESRC with the mask `0x0fff0fff` (v4.4 `intel_display.c`
+/// `intel_gen6_queue_flip`, lines 11016/11052) and caps Gen3 DRM modes at
+/// 4096x4096 (v2.6.39 `intel_display.c` lines 7429-7430: `IS_GEN3` →
+/// `max_width = max_height = 4096`). Largest representable value is
+/// 0x0FFF + 1 = 4096; 4097 is the first truncated one.
+pub const MAX_DIMENSION_VALUE: u32 = 0x1000;
+
+/// Which Gen3 packed register field a mode value feeds (issue #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedField {
+    /// HTOTAL/HBLANK high or low 13-bit half.
+    HTotal,
+    /// HSYNC high or low 13-bit half.
+    HSync,
+    /// VTOTAL/VBLANK high or low 13-bit half.
+    VTotal,
+    /// VSYNC high or low 13-bit half.
+    VSync,
+    /// PIPESRC/DSPSIZE horizontal 12-bit dimension.
+    HDisplay,
+    /// PIPESRC/DSPSIZE vertical 12-bit dimension.
+    VDisplay,
+}
+
+/// Typed refusal from [`encode_mode`] (issue #3): malformed input is
+/// refused, never masked into a plausible but wrong hardware mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeError {
+    /// Only 32bpp is encodable.
+    Bpp,
+    /// The timing ordering invariants (hdisplay ≤ hsync_start < hsync_end
+    /// ≤ htotal, likewise vertical) do not hold.
+    Ordering,
+    /// `value` does not fit the Gen3 register field `field` and a mask
+    /// would have encoded a different mode.
+    FieldOverflow { field: PackedField, value: u32 },
+}
+
+/// Pack a timing pair into a Gen3 pipe-timing register half pair.
+///
+/// The `& 0x1FFF` masks the old encoding applied here are gone: [`encode_mode`]
+/// proves every value ≤ [`MAX_TIMING_VALUE`] before packing, so a mask could
+/// only hide a future validation drift (issue #3).
 fn pack_timing(start: u32, end: u32) -> u32 {
-    // Gen3: (end-1) << 16 | (start-1), 13-bit fields.
-    ((end - 1) & 0x1FFF) << 16 | ((start - 1) & 0x1FFF)
+    (end - 1) << 16 | (start - 1)
 }
 
 /// Encoded register values for a mode (pipe B).
@@ -320,9 +377,18 @@ pub struct ModeRegs {
     pub dspsize: u32,
 }
 
-pub fn encode_mode(mode: &Mode, bpp: u32) -> Option<ModeRegs> {
+/// Encode a mode line into pipe-B register values.
+///
+/// Fail-closed (issue #3): every packed field is validated against its real
+/// Gen3 width *before* packing — 13-bit timing halves ([`MAX_TIMING_VALUE`])
+/// and 12-bit PIPESRC/DSPSIZE dimensions ([`MAX_DIMENSION_VALUE`]) — and an
+/// oversized value returns [`EncodeError::FieldOverflow`] naming the field,
+/// instead of being masked into a different mode. Values are checked in a
+/// fixed order: dimensions, then horizontal timing (sync start, sync end,
+/// total), then vertical timing.
+pub fn encode_mode(mode: &Mode, bpp: u32) -> Result<ModeRegs, EncodeError> {
     if bpp != 32 {
-        return None;
+        return Err(EncodeError::Bpp);
     }
     if mode.hdisplay == 0
         || mode.vdisplay == 0
@@ -335,22 +401,46 @@ pub fn encode_mode(mode: &Mode, bpp: u32) -> Option<ModeRegs> {
         || mode.vsync_end <= mode.vsync_start
         || mode.vtotal < mode.vsync_end
     {
-        return None;
+        return Err(EncodeError::Ordering);
+    }
+    // Width checks, fixed order: dimensions (12-bit PIPESRC/DSPSIZE fields)
+    // first, then horizontal timing, then vertical (13-bit fields). Each
+    // half of every packed register is covered: HTOTAL/HBLANK halves are
+    // hdisplay (≤ 4096 via the dimension check) and htotal; HSYNC halves
+    // are hsync_start and hsync_end; PIPESRC/DSPSIZE halves are the
+    // display dimensions themselves.
+    for (value, max, field) in [
+        (mode.hdisplay, MAX_DIMENSION_VALUE, PackedField::HDisplay),
+        (mode.vdisplay, MAX_DIMENSION_VALUE, PackedField::VDisplay),
+        (mode.hsync_start, MAX_TIMING_VALUE, PackedField::HSync),
+        (mode.hsync_end, MAX_TIMING_VALUE, PackedField::HSync),
+        (mode.htotal, MAX_TIMING_VALUE, PackedField::HTotal),
+        (mode.vsync_start, MAX_TIMING_VALUE, PackedField::VSync),
+        (mode.vsync_end, MAX_TIMING_VALUE, PackedField::VSync),
+        (mode.vtotal, MAX_TIMING_VALUE, PackedField::VTotal),
+    ] {
+        if value > max {
+            return Err(EncodeError::FieldOverflow { field, value });
+        }
     }
     let bytes_per_pixel = bpp / 8;
     let stride = mode.hdisplay * bytes_per_pixel;
-    Some(ModeRegs {
+    Ok(ModeRegs {
         htotal: pack_timing(mode.hdisplay, mode.htotal),
         hblank: pack_timing(mode.hdisplay, mode.htotal),
         hsync: pack_timing(mode.hsync_start, mode.hsync_end),
         vtotal: pack_timing(mode.vdisplay, mode.vtotal),
         vblank: pack_timing(mode.vdisplay, mode.vtotal),
         vsync: pack_timing(mode.vsync_start, mode.vsync_end),
-        // PIPESRC: (hdisplay-1)<<16 | (vdisplay-1)
-        pipesrc: ((mode.hdisplay - 1) & 0x0FFF) << 16 | ((mode.vdisplay - 1) & 0x0FFF),
+        // PIPESRC: (hdisplay-1)<<16 | (vdisplay-1), 12-bit halves
+        // (Linux reads the register with mask 0x0fff0fff — see
+        // MAX_DIMENSION_VALUE).
+        pipesrc: (mode.hdisplay - 1) << 16 | (mode.vdisplay - 1),
         dspstride_bytes: stride,
-        // DSPSIZE: (vdisplay-1)<<16 | (hdisplay-1)
-        dspsize: ((mode.vdisplay - 1) & 0x0FFF) << 16 | ((mode.hdisplay - 1) & 0x0FFF),
+        // DSPSIZE: (vdisplay-1)<<16 | (hdisplay-1), 12-bit halves
+        // (non-PCH write order per Linux v2.6.39 intel_display.c
+        // lines 5122-5129).
+        dspsize: (mode.vdisplay - 1) << 16 | (mode.hdisplay - 1),
     })
 }
 
@@ -483,7 +573,10 @@ pub fn modeset_pipe_b<M: Mmio>(
     bpp: u32,
 ) -> Option<ModeRegs> {
     let pll = solve_pll(mode.dot_khz)?;
-    let regs = encode_mode(mode, bpp)?;
+    // The modeset surface stays Option-based (the kernel consumes it that
+    // way); a typed encode refusal — including the issue #3 field-overflow
+    // refusals — simply aborts the modeset.
+    let regs = encode_mode(mode, bpp).ok()?;
 
     // 1) FP0, then DPLL with the VCO disabled (lines 4932-4933).
     mmio.write32(REG_FP0_B, pll.fp0);
@@ -621,9 +714,209 @@ mod tests {
     #[test]
     fn encode_rejects_bad_modes() {
         let mut m = Mode::MODE_1280X800_60;
-        assert!(encode_mode(&m, 16).is_none()); // only 32bpp
+        assert_eq!(encode_mode(&m, 16), Err(EncodeError::Bpp)); // only 32bpp
         m.htotal = 1000; // < hsync_end
-        assert!(encode_mode(&m, 32).is_none());
+        assert_eq!(encode_mode(&m, 32), Err(EncodeError::Ordering));
+    }
+
+    // --- Tests for issue #3 (register-field overflow is refused, not masked) ---
+
+    #[test]
+    fn htotal_field_boundary() {
+        // Largest accepted: the 13-bit HTOTAL half holds htotal-1, so
+        // htotal = 0x1FFF + 1 = 8192 still fits.
+        let m = Mode {
+            htotal: 8192,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        // First rejected: 8193-1 = 0x2000 needs 14 bits. The old masked
+        // encoder silently wrote (8192 & 0x1FFF) = 0 — a total of 1.
+        let m = Mode {
+            htotal: 8193,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::HTotal,
+                value: 8193
+            })
+        );
+    }
+
+    #[test]
+    fn vtotal_field_boundary() {
+        let m = Mode {
+            vtotal: 8192,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        let m = Mode {
+            vtotal: 8193,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::VTotal,
+                value: 8193
+            })
+        );
+    }
+
+    #[test]
+    fn hsync_field_boundaries() {
+        // Sync coordinates feed the HSYNC halves: largest consistent mode
+        // has hsync_start = 8191, hsync_end = htotal = 8192.
+        let m = Mode {
+            hsync_start: 8191,
+            hsync_end: 8192,
+            htotal: 8192,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        // First rejected hsync_end (with hsync_start still in range):
+        // hsync_end - 1 = 0x2000 needs 14 bits; the check order surfaces
+        // hsync_end before htotal.
+        let m = Mode {
+            hsync_end: 8193,
+            htotal: 8193,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::HSync,
+                value: 8193
+            })
+        );
+        // First rejected hsync_start: any consistent mode with
+        // hsync_start = 8193 needs hsync_end >= 8194, and the fixed check
+        // order reports the pushed field itself.
+        let m = Mode {
+            hsync_start: 8193,
+            hsync_end: 8194,
+            htotal: 8194,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::HSync,
+                value: 8193
+            })
+        );
+    }
+
+    #[test]
+    fn vsync_field_boundaries() {
+        let m = Mode {
+            vsync_start: 8191,
+            vsync_end: 8192,
+            vtotal: 8192,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        let m = Mode {
+            vsync_end: 8193,
+            vtotal: 8193,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::VSync,
+                value: 8193
+            })
+        );
+        let m = Mode {
+            vsync_start: 8193,
+            vsync_end: 8194,
+            vtotal: 8194,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::VSync,
+                value: 8193
+            })
+        );
+    }
+
+    #[test]
+    fn dimension_field_boundaries() {
+        // Dimensions feed the 12-bit PIPESRC/DSPSIZE halves: largest
+        // accepted is 4096 = 0x0FFF + 1, first rejected 4097.
+        let m = Mode {
+            hdisplay: 4096,
+            hsync_start: 4096,
+            hsync_end: 4097,
+            htotal: 4097,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        let m = Mode {
+            hdisplay: 4097,
+            hsync_start: 4097,
+            hsync_end: 4098,
+            htotal: 4098,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::HDisplay,
+                value: 4097
+            })
+        );
+        // Vertical mirror.
+        let m = Mode {
+            vdisplay: 4096,
+            vsync_start: 4096,
+            vsync_end: 4097,
+            vtotal: 4097,
+            ..Mode::MODE_1280X800_60
+        };
+        assert!(encode_mode(&m, 32).is_ok());
+        let m = Mode {
+            vdisplay: 4097,
+            vsync_start: 4097,
+            vsync_end: 4098,
+            vtotal: 4098,
+            ..Mode::MODE_1280X800_60
+        };
+        assert_eq!(
+            encode_mode(&m, 32),
+            Err(EncodeError::FieldOverflow {
+                field: PackedField::VDisplay,
+                value: 4097
+            })
+        );
+    }
+
+    #[test]
+    fn max_13bit_mode_packs_exact_fields() {
+        // The largest all-13-bit mode packs every half at its exact
+        // boundary value 0x1FFF — byte-identical to what the packing must
+        // produce, with no mask in the path.
+        let m = Mode {
+            hsync_start: 8191,
+            hsync_end: 8192,
+            htotal: 8192,
+            vsync_start: 8191,
+            vsync_end: 8192,
+            vtotal: 8192,
+            ..Mode::MODE_1280X800_60
+        };
+        let r = encode_mode(&m, 32).expect("max timing mode encodes");
+        assert_eq!(r.htotal, (8192 - 1) << 16 | (1280 - 1));
+        assert_eq!(r.hblank, (8192 - 1) << 16 | (1280 - 1));
+        assert_eq!(r.hsync, (8192 - 1) << 16 | (8191 - 1));
+        assert_eq!(r.vtotal, (8192 - 1) << 16 | (800 - 1));
+        assert_eq!(r.vblank, (8192 - 1) << 16 | (800 - 1));
+        assert_eq!(r.vsync, (8192 - 1) << 16 | (8191 - 1));
     }
 
     #[test]
