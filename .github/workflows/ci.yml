@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          target: x86_64-unknown-none
+
+      name: Check formatting
+      run: cargo fmt --all --check
+
+      name: Check clippy
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+      name: Run tests
+      run: cargo test --workspace
+
+      name: Check no_std build
+        run: cargo check -p gma950 --target x86_64-unknown-none
