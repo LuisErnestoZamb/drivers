@@ -651,3 +651,5 @@ mod tests {
         );
     }
 }
+
+fn ci_selftest_fmt_violation( ) { let _x=1; }
