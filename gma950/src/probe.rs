@@ -420,7 +420,10 @@ mod tests {
             DispPlanePixelFormat::decode(dspcntr_raw),
             DispPlanePixelFormat::Bpp32NoAlpha
         );
-        assert!(state.plane.trickle_feed_disable);
+        // Trickle feed stays enabled: Linux v2.6.39 intel_display.c line 2184
+        // sets DISPPLANE_TRICKLE_FEED_DISABLE only for `HAS_PCH_SPLIT(dev)`
+        // (v4.4 narrows it to IS_G4X), and the 945GM is neither.
+        assert!(!state.plane.trickle_feed_disable);
         assert_eq!(state.fb_base, fb);
         assert_eq!(state.stride_bytes, 1280 * 4);
 

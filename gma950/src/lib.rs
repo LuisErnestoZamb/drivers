@@ -164,9 +164,17 @@ pub const DSPCNTR_32BPP_NO_ALPHA: u32 = 6 << 26;
 ///   DISPPLANE_SEL_PIPE_B = 1 << 24
 pub const DSPBCNTR_GAMMA_ENABLE: u32 = 1 << 30;
 pub const DISPPLANE_SEL_PIPE_B: u32 = 1 << 24;
-/// Trickle-feed disable (bit 14). intel_pipe_set_base ORs it unconditionally
-/// for every generation (Linux v2.6.39 intel_display.c line 2185); the
-/// i915_reg.h definition carries a historical "Ironlake" comment (line 2572).
+/// Trickle-feed disable (bit 14), **PCH-split only**.
+///
+/// Linux v2.6.39 `intel_display.c` guards the write with
+/// `if (HAS_PCH_SPLIT(dev))` (line 2184-2186: "must disable"), and the later
+/// guard in v4.4 `intel_display.c` line 2770-2771 narrows it to `IS_G4X(dev)`.
+/// The 945GM is neither PCH-split nor G4X, so [`modeset_pipe_b`] must leave
+/// the bit clear on this hardware. The constant stays exported so a future
+/// PCH/G4X modeset can set it and [`crate::PlaneControl`] can decode it from
+/// live state.
+/// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h line 2572:
+///   DISPPLANE_TRICKLE_FEED_DISABLE = (1<<14) /* Ironlake */
 pub const DISPPLANE_TRICKLE_FEED_DISABLE: u32 = 1 << 14;
 
 pub const REFCLK_KHZ: u32 = 96_000;
@@ -603,7 +611,9 @@ fn compose_lvds(live: u32, p2: u32) -> u32 {
 ///    control word without the enable bit (lines 4890-4899, write at 5155),
 ///    `intel_enable_plane`'s RMW of the enable bit (lines 1571-1585, called
 ///    at line 5158), then `intel_pipe_set_base`'s RMW of the live value that
-///    selects the pixel format and stops trickle feed (lines 2155-2187).
+///    selects the pixel format (lines 2155-2187). Trickle feed stays enabled:
+///    the source sets `DISPPLANE_TRICKLE_FEED_DISABLE` only under
+///    `if (HAS_PCH_SPLIT(dev))` (line 2184), and the 945GM is not PCH-split.
 /// 9. `DSPBSTRIDE` then `DSPBADDR` (lines 2194, 2200) — the base write
 ///    latches the plane on Gen3.
 ///
@@ -654,7 +664,13 @@ pub fn modeset_pipe_b<M: Mmio>(
     // 7) PIPECONF read-modify-write: seed from the live register (line 4887),
     //    clear the interlace field for the progressive modes this crate
     //    encodes (lines 5098-5106, write at 5142). Every other bit — BPC,
-    //    gamma, dither, double-wide — survives untouched.
+    //    gamma, dither, double-wide — survives untouched. The cleared pattern
+    //    is exactly the source's clear mask in this branch,
+    //    `pipeconf &= ~PIPECONF_INTERLACE_W_FIELD_INDICATION` (i915_reg.h line
+    //    2280, `6 << 21`), reproduced verbatim: upstream has no
+    //    `PIPECONF_INTERLACE_MASK` in v2.6.39 (it arrived in later kernels),
+    //    so other interlace encodings are left as the cited revision leaves
+    //    them.
     let pipeconf = mmio.read32(REG_PIPEBCONF) & !PIPECONF_INTERLACE_W_FIELD_INDICATION;
     mmio.write32(REG_PIPEBCONF, pipeconf);
     // intel_enable_pipe (lines 1495-1522, called at 5145): re-read and set
@@ -676,10 +692,13 @@ pub fn modeset_pipe_b<M: Mmio>(
         mmio.write32(REG_DSPBCNTR, dspcntr_live | DSPCNTR_ENABLE);
     }
     // Phase 3 — intel_pipe_set_base (lines 2155-2187): read-modify-write the
-    // live value to select the pixel format and stop trickle feed; unrelated
-    // live bits survive both RMWs.
-    let dspcntr_base =
-        mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA | DISPPLANE_TRICKLE_FEED_DISABLE;
+    // live value to select 32bpp-no-alpha, keeping every unrelated bit. On
+    // this path the source's `dspcntr &= ~DISPPLANE_PIXFORMAT_MASK` step is a
+    // no-op — phase 1 already wrote a control word whose format field is 0 —
+    // so the OR below is the source's clear-then-set with the clear proven
+    // unnecessary. Trickle feed is not disabled: line 2184 sets it only for
+    // `HAS_PCH_SPLIT(dev)`, and the 945GM is not PCH-split.
+    let dspcntr_base = mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA;
     mmio.write32(REG_DSPBCNTR, dspcntr_base);
 
     // 9) Stride then base (lines 2194, 2200); DSPBADDR latches the plane on
@@ -988,10 +1007,20 @@ mod tests {
 
         // 1280x800@60 solves p2 = 14: the LVDS write must be the seeded state
         // plus port enable / A0-A2 power / pipe-B select and minus the
-        // dual-channel pair power — a blind constant never matches.
-        let expected_lvds = compose_lvds(lvds_seed, 14);
+        // dual-channel pair power. The expectation is spelled out from the
+        // register constants, NOT via `compose_lvds`, so a wrong p2-dependent
+        // pair power fails this test instead of moving the expectation with
+        // the bug (issue #8 acceptance gate).
+        let expected_lvds =
+            (lvds_seed | LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP)
+                & !(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
         assert_ne!(expected_lvds, lvds_seed, "p2=14 must change the value");
         let lvds_i = mmio.write_index(REG_LVDS, expected_lvds).unwrap();
+        assert_eq!(
+            mmio.writes.iter().filter(|w| w.reg == REG_LVDS).count(),
+            1,
+            "exactly one LVDS read-modify-write"
+        );
         let fp0_i = mmio.write_index(REG_FP0_B, 0x0002_0D07).unwrap();
         let dpll_off_i = mmio.write_index(REG_DPLL_B, 0x1802_0000).unwrap();
         let dpll_on_i = mmio.write_index(REG_DPLL_B, 0x9802_0000).unwrap();
@@ -1010,7 +1039,8 @@ mod tests {
             .write_index(REG_PIPEBCONF, pipeconf_seed | PIPECONF_ENABLE)
             .unwrap();
         // Plane control phases: fresh control word (no enable, no pixel
-        // format), then enable, then pixel format + trickle feed.
+        // format), then enable, then pixel format (no trickle feed on a
+        // non-PCH Gen3 — v2.6.39 line 2184).
         let dspcntr_fresh = DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
         let dspcntr_fresh_i = mmio.write_index(REG_DSPBCNTR, dspcntr_fresh).unwrap();
         let dspcntr_en_i = mmio
@@ -1019,10 +1049,7 @@ mod tests {
         let dspcntr_pixfmt_i = mmio
             .write_index(
                 REG_DSPBCNTR,
-                dspcntr_fresh
-                    | DSPCNTR_ENABLE
-                    | DSPCNTR_32BPP_NO_ALPHA
-                    | DISPPLANE_TRICKLE_FEED_DISABLE,
+                dspcntr_fresh | DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA,
             )
             .unwrap();
         let stride_i = mmio
@@ -1185,27 +1212,28 @@ mod tests {
     fn plane_b_modeset_includes_gamma_and_pipe_select() {
         // Execute modeset_pipe_b and verify the final DSPBCNTR write against
         // the source-derived literal: enable (31) + gamma (30) +
-        // 32bpp-no-alpha (29:26 = 6) + pipe-B select (24) + trickle-feed
-        // disable (14) = 0xd900_4000. The enable bit arrives via
-        // intel_enable_plane's RMW and the pixel format via
-        // intel_pipe_set_base's RMW (issue #8).
+        // 32bpp-no-alpha (29:26 = 6) + pipe-B select (24) = 0xD900_0000. The
+        // enable bit arrives via intel_enable_plane's RMW and the pixel
+        // format via intel_pipe_set_base's RMW (issue #8). Trickle-feed
+        // disable (bit 14) is deliberately absent: Linux v2.6.39
+        // intel_display.c line 2184 sets it only under
+        // `if (HAS_PCH_SPLIT(dev))`, and the 945GM is not PCH-split.
         // Linux v2.6.39 intel_display.c / i915_reg.h:
         //   DSPCNTR_ENABLE = 1 << 31
         //   DSPCNTR_32BPP_NO_ALPHA = 6 << 26
         //   DSPBCNTR_GAMMA_ENABLE = 1 << 30
         //   DISPPLANE_SEL_PIPE_B = 1 << 24
-        //   DISPPLANE_TRICKLE_FEED_DISABLE = 1 << 14
         let mut mmio = FakeMmio::new();
         let mode = Mode::MODE_1280X800_60;
         let fb = 0xC000_0000u32;
         let _regs = modeset_pipe_b(&mut mmio, &mode, fb, 32).expect("modeset");
 
         // Verify the actual DSPBCNTR write value against source-derived literal
-        let expected_plane_ctrl: u32 = 0xd900_4000;
+        let expected_plane_ctrl: u32 = 0xD900_0000;
         assert_eq!(
             mmio.last_write(REG_DSPBCNTR),
             Some(expected_plane_ctrl),
-            "REG_DSPBCNTR should be 0xd900_4000 (enable + 32bpp + gamma + pipe-B + trickle feed)"
+            "REG_DSPBCNTR should be 0xD900_0000 (enable + 32bpp + gamma + pipe-B)"
         );
 
         // Verify the value has correct bit composition
@@ -1220,10 +1248,10 @@ mod tests {
             "pipe-B select bit set"
         );
         assert_eq!((plane_ctrl >> 26) & 0xf, 0b0110, "32bpp-no-alpha bits");
-        assert_ne!(
+        assert_eq!(
             plane_ctrl & DISPPLANE_TRICKLE_FEED_DISABLE,
             0,
-            "trickle feed disabled"
+            "trickle feed stays enabled on a non-PCH Gen3 (v2.6.39 line 2184)"
         );
     }
 
@@ -1370,8 +1398,9 @@ mod tests {
         // DSPBCNTR follows the source's three phases: a fresh gamma+pipe-B
         // control word without the enable bit (intel_crtc_mode_set), the
         // enable bit RMW (intel_enable_plane), then the intel_pipe_set_base
-        // RMW that adds the pixel format and trickle-feed disable to the
-        // live value. No phase may collapse into one blind write.
+        // RMW that adds the pixel format to the live value. No phase may
+        // collapse into one blind write, and no phase may set the PCH-only
+        // trickle-feed bit on this non-PCH Gen3 part.
         let mut mmio = FakeMmio::new();
         modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
 
@@ -1387,8 +1416,85 @@ mod tests {
             [
                 fresh,
                 fresh | DSPCNTR_ENABLE,
-                fresh | DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA | DISPPLANE_TRICKLE_FEED_DISABLE,
+                fresh | DSPCNTR_ENABLE | DSPCNTR_32BPP_NO_ALPHA,
             ]
+        );
+        assert_eq!(
+            dspcntr_writes[2] & DISPPLANE_TRICKLE_FEED_DISABLE,
+            0,
+            "Gen3 non-PCH leaves trickle feed alone (v2.6.39 line 2184)"
+        );
+    }
+
+    /// MMIO wrapper that injects a marker bit into one chosen DSPBCNTR read,
+    /// so a test can prove the plane control is read-modify-written instead
+    /// of written from a constant.
+    struct MarkerReadMmio {
+        inner: FakeMmio,
+        dspcntr_reads: u32,
+        inject_on_read: u32,
+        marker: u32,
+    }
+
+    impl MarkerReadMmio {
+        fn new(inject_on_read: u32, marker: u32) -> Self {
+            Self {
+                inner: FakeMmio::new(),
+                dspcntr_reads: 0,
+                inject_on_read,
+                marker,
+            }
+        }
+    }
+
+    impl Mmio for MarkerReadMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            let value = self.inner.read32(reg);
+            if reg == REG_DSPBCNTR {
+                self.dspcntr_reads += 1;
+                if self.dspcntr_reads == self.inject_on_read {
+                    return value | self.marker;
+                }
+            }
+            value
+        }
+        fn write32(&mut self, reg: u32, value: u32) {
+            self.inner.write32(reg, value);
+        }
+    }
+
+    #[test]
+    fn plane_control_base_update_preserves_live_bits() {
+        // The third DSPBCNTR phase (intel_pipe_set_base) must merge the pixel
+        // format into the value it reads back, not write a constant. A marker
+        // bit that only the read returns (never written by any earlier phase)
+        // must therefore appear in the final write.
+        //
+        // MUTATION KILLED: replacing
+        //   `read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA`
+        // with a constant control word drops the marker and fails; so does
+        // re-adding DISPPLANE_TRICKLE_FEED_DISABLE to the final write.
+        const MARKER: u32 = 1 << 5; // unrelated to format/enable/gamma/pipe/trickle
+        let mut mmio = MarkerReadMmio::new(2, MARKER); // read #2 == base update
+        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+
+        let final_write = mmio
+            .inner
+            .writes
+            .iter()
+            .rev()
+            .find(|w| w.reg == REG_DSPBCNTR)
+            .map(|w| w.value)
+            .expect("DSPBCNTR written");
+        assert_ne!(
+            final_write & MARKER,
+            0,
+            "base update must read-modify-write the live control word"
+        );
+        assert_eq!(
+            final_write,
+            0xD900_0000 | MARKER,
+            "fresh+enable+pixel format, merged with the live marker bit"
         );
     }
 }

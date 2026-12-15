@@ -25,12 +25,11 @@
 #![allow(dead_code)]
 
 use super::{
-    DISPPLANE_SEL_PIPE_B, DISPPLANE_TRICKLE_FEED_DISABLE, DSPBCNTR_GAMMA_ENABLE,
-    DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio, Mode, ModeRegs, PIPECONF_ENABLE,
-    PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR,
-    REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B,
-    REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B, REG_VTOTAL_B,
-    compose_lvds, encode_mode, solve_pll,
+    DISPPLANE_SEL_PIPE_B, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio,
+    Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, REG_DPLL_B,
+    REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B,
+    REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B,
+    REG_VSYNC_B, REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
 };
 
 /// Snapshot of all registers changed during a modeset.
@@ -331,9 +330,10 @@ pub fn modeset_transactional<M: Mmio>(
     if dspcntr_live & DSPCNTR_ENABLE == 0 {
         mmio.write32(REG_DSPBCNTR, dspcntr_live | DSPCNTR_ENABLE);
     }
-    // Phase 3: pixel format + trickle feed disable (2155-2187)
-    let dspcntr_base =
-        mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA | DISPPLANE_TRICKLE_FEED_DISABLE;
+    // Phase 3: pixel format (2155-2187). Trickle feed is PCH-split only
+    // (line 2184), so a non-PCH Gen3 part leaves it alone — same as
+    // `modeset_pipe_b`.
+    let dspcntr_base = mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA;
     mmio.write32(REG_DSPBCNTR, dspcntr_base);
 
     // 11) Stride then base (lines 2194, 2200) - DSPBADDR latches plane on Gen3
@@ -730,5 +730,41 @@ mod tests {
 
         // These should be different
         assert_ne!(original_error, restore_failed);
+    }
+
+    #[test]
+    fn transactional_modeset_keeps_lvds_rmw_and_gen3_plane_bits() {
+        // The transactional path must perform the same preserved-state modeset
+        // as `modeset_pipe_b`, not a blind full-register write.
+        //
+        // MUTATION KILLED: if the transactional LVDS write stops being the
+        // read-modify-write composition (e.g. a fixed
+        // PORT_EN|PIPE_B|A0A2|pairs constant), the border/A3/dither/polarity
+        // bits seeded here disappear; if the plane write re-adds
+        // DISPPLANE_TRICKLE_FEED_DISABLE, the 0xD900_0000 literal breaks.
+        let lvds_seed = crate::LVDS_BORDER_ENABLE
+            | crate::LVDS_A3_POWER_UP
+            | crate::LVDS_ENABLE_DITHER
+            | crate::LVDS_VSYNC_POLARITY
+            | crate::LVDS_HSYNC_POLARITY;
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_LVDS, lvds_seed);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(matches!(result, ModeSetResult::Success(_)));
+
+        let written = mmio.last_write(REG_LVDS).expect("LVDS written");
+        let preserved = crate::LVDS_BORDER_ENABLE
+            | crate::LVDS_A3_POWER_MASK
+            | crate::LVDS_ENABLE_DITHER
+            | crate::LVDS_VSYNC_POLARITY
+            | crate::LVDS_HSYNC_POLARITY;
+        assert_eq!(written & preserved, lvds_seed, "seeded LVDS bits survive");
+        // 1280x800@60 solves p2 = 14, so the dual-channel pairs are cleared.
+        assert_eq!(
+            written & (crate::LVDS_B0B3_POWER_MASK | crate::LVDS_CLKB_POWER_MASK),
+            0
+        );
+        assert_eq!(mmio.last_write(REG_DSPBCNTR), Some(0xD900_0000));
     }
 }
