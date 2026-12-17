@@ -131,10 +131,14 @@ pub const LVDS_B0B3_POWER_UP: u32 = 3 << 2;
 /// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h line 1451:
 ///   LVDS_ENABLE_DITHER = (1 << 25)
 pub const LVDS_ENABLE_DITHER: u32 = 1 << 25;
-/// LVDS sync-polarity bits. Preserved by the modeset: the source rewrites
-/// them only when the adjusted mode declares polarity flags (Linux v2.6.39
-/// intel_display.c lines 5006-5020), and polarity discovery is a separate
-/// issue in this crate.
+/// LVDS sync-polarity bits. **Derived from the adjusted mode**, never
+/// preserved from firmware: upstream starts `lvds_sync` at zero (Linux
+/// v2.6.39 `intel_display.c` line 4543), sets a bit only for a
+/// negative-sync flag of the adjusted mode (lines 5005-5008 — a positive
+/// sync leaves the bit clear), and then ALWAYS reconciles the live
+/// register against that derived value (lines 5009-5020: clear both bits,
+/// OR the derived ones). A positive-sync mode therefore clears
+/// firmware-programmed negative-sync bits.
 /// Linux v2.6.39 drivers/gpu/drm/i915/i915_reg.h lines 1453-1454:
 ///   LVDS_VSYNC_POLARITY = (1 << 21), LVDS_HSYNC_POLARITY = (1 << 20)
 pub const LVDS_VSYNC_POLARITY: u32 = 1 << 21;
@@ -327,6 +331,14 @@ pub struct Mode {
     pub vsync_end: u32,
     pub vtotal: u32,
     pub dot_khz: u32,
+    /// Sync polarity of the adjusted mode — the mode's "flags" in upstream
+    /// terms. The modeset derives the LVDS port polarity from this field
+    /// alone (upstream starts `lvds_sync` at zero, sets a bit only for a
+    /// negative-sync flag and always reconciles the live register against
+    /// the derived value; Linux v2.6.39 `intel_display.c` lines 4543,
+    /// 5005-5020). A firmware-programmed polarity never survives a modeset
+    /// whose mode disagrees with it.
+    pub sync: PanelSync,
 }
 
 impl Mode {
@@ -350,6 +362,13 @@ impl Mode {
         vsync_end: 804,   // vsync_start + sync 3
         vtotal: 832,      // per issue #28 example
         dot_khz: 71_885,
+        // Synthetic worked example, not a panel capture: the CVT-default
+        // polarities (+h, −v) — the same mapping the crate's EDID fixture
+        // uses (misc bit 1 set, bit 2 clear → +hsync, −vsync).
+        sync: PanelSync {
+            h: SyncPolarity::Positive,
+            v: SyncPolarity::Negative,
+        },
     };
 }
 
@@ -559,15 +578,22 @@ impl Mmio for FakeMmio {
 /// Compose the LVDS port value for a modeset from the live register value.
 ///
 /// Linux v2.6.39 `intel_display.c` lines 4962-5022: the live LVDS value is
-/// read and only port enable, A0-A2/CLKA pair power, pipe selection and the
-/// p2-dependent B0-B3/CLKB pair power are adjusted. Border, A3 (24-bit mode),
-/// dither and the sync-polarity bits are left exactly as the firmware set
-/// them: the source ORs `lvds_border_bits` (panel-fitter state, line 4973),
-/// deliberately does not touch A3 (lines 4994-4996), adjusts dither only on
-/// Gen >= 4 (lines 5000-5005) and rewrites polarity only when the adjusted
-/// mode declares flags (lines 5006-5020). Panel EDID/polarity discovery is a
-/// separate issue in this crate, so no value is invented for those fields.
-fn compose_lvds(live: u32, p2: u32) -> u32 {
+/// read and port enable, A0-A2/CLKA pair power, pipe selection and the
+/// p2-dependent B0-B3/CLKB pair power are adjusted. Border, A3 (24-bit mode)
+/// and dither stay exactly as the firmware set them: the source ORs
+/// `lvds_border_bits` (panel-fitter state, line 4973), deliberately does not
+/// touch A3 (lines 4994-4996) and adjusts dither only on Gen >= 4 (lines
+/// 5000-5005 — the 945GM is Gen 3).
+///
+/// The sync-polarity bits are NOT preserved: the source derives `lvds_sync`
+/// from the adjusted mode alone — it starts at zero (line 4543) and a bit is
+/// set only for a negative-sync flag (lines 5005-5008) — then ALWAYS
+/// reconciles the live register against that derived value (lines
+/// 5009-5020: clear both polarity bits, OR `lvds_sync`). A mode with
+/// positive syncs therefore clears firmware-programmed negative-sync bits;
+/// keeping the firmware polarity would leave the port synced against the
+/// mode the pipe is being programmed for.
+fn compose_lvds(live: u32, p2: u32, sync: &PanelSync) -> u32 {
     let mut lvds = live;
     // Line 4964: temp |= LVDS_PORT_EN | LVDS_A0A2_CLKA_POWER_UP.
     lvds |= LVDS_PORT_EN | LVDS_A0A2_CLKA_POWER_UP;
@@ -583,6 +609,20 @@ fn compose_lvds(live: u32, p2: u32) -> u32 {
     } else {
         lvds &= !(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
     }
+    // Lines 4543 + 5005-5008: `lvds_sync` starts at zero and a bit is set
+    // exactly for a negative-sync flag of the adjusted mode.
+    let mut lvds_sync = 0;
+    if sync.h == SyncPolarity::Negative {
+        lvds_sync |= LVDS_HSYNC_POLARITY;
+    }
+    if sync.v == SyncPolarity::Negative {
+        lvds_sync |= LVDS_VSYNC_POLARITY;
+    }
+    // Lines 5009-5020: the live register is always reconciled against the
+    // derived value. Upstream gates the rewrite on inequality only to skip
+    // its DRM_INFO log; the resulting register value is identical.
+    lvds &= !(LVDS_HSYNC_POLARITY | LVDS_VSYNC_POLARITY);
+    lvds |= lvds_sync;
     lvds
 }
 
@@ -592,9 +632,11 @@ fn compose_lvds(live: u32, p2: u32) -> u32 {
 ///
 /// 1. `FP0_B`, then `DPLL_B` with the VCO disabled (lines 4932-4933).
 /// 2. `LVDS` read-modify-write — "The LVDS pin pair needs to be on before
-///    the DPLLs are enabled" (lines 4957-5022); only port enable, A0-A2/CLKA
-///    power, pipe select and the p2-dependent B0-B3/CLKB pair power change,
-///    everything else is preserved from the live value (`compose_lvds`).
+///    the DPLLs are enabled" (lines 4957-5022); port enable, A0-A2/CLKA
+///    power, pipe select, the p2-dependent B0-B3/CLKB pair power and the
+///    sync-polarity bits (derived from the adjusted mode, lines 4543 +
+///    5005-5020) change, everything else is preserved from the live value
+///    (`compose_lvds`).
 /// 3. `DPLL_B` VCO enable (line 5045) plus the Gen < 4 pixel-multiplier
 ///    stability re-write of the same value (lines 5062-5068); the 945GM is
 ///    Gen 3 and takes the re-write branch.
@@ -638,7 +680,7 @@ pub fn modeset_pipe_b<M: Mmio>(
 
     // 2) LVDS read-modify-write, before the DPLL is enabled (lines 4957-5022).
     let lvds_live = mmio.read32(REG_LVDS);
-    mmio.write32(REG_LVDS, compose_lvds(lvds_live, pll.p2));
+    mmio.write32(REG_LVDS, compose_lvds(lvds_live, pll.p2, &mode.sync));
 
     // 3) DPLL VCO enable (line 5045), then the Gen < 4 pixel-multiplier
     //    stability re-write of the same value (lines 5062-5068).
@@ -1007,13 +1049,19 @@ mod tests {
 
         // 1280x800@60 solves p2 = 14: the LVDS write must be the seeded state
         // plus port enable / A0-A2 power / pipe-B select and minus the
-        // dual-channel pair power. The expectation is spelled out from the
-        // register constants, NOT via `compose_lvds`, so a wrong p2-dependent
-        // pair power fails this test instead of moving the expectation with
-        // the bug (issue #8 acceptance gate).
-        let expected_lvds =
-            (lvds_seed | LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP)
-                & !(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
+        // dual-channel pair power. The polarity is derived from the mode,
+        // not preserved: MODE_1280X800_60 declares +hsync/−vsync, so the
+        // derived `lvds_sync` is LVDS_VSYNC_POLARITY only — the seeded
+        // HSYNC bit is reconciled away (upstream lines 4543 + 5005-5020).
+        // The expectation is spelled out from the register constants, NOT
+        // via `compose_lvds`, so a wrong p2-dependent pair power fails this
+        // test instead of moving the expectation with the bug (issue #8
+        // acceptance gate).
+        let expected_lvds = ((lvds_seed & !LVDS_HSYNC_POLARITY)
+            | LVDS_PORT_EN
+            | LVDS_PIPE_B_SELECT
+            | LVDS_A0A2_CLKA_POWER_UP)
+            & !(LVDS_B0B3_POWER_UP | LVDS_CLKB_POWER_UP);
         assert_ne!(expected_lvds, lvds_seed, "p2=14 must change the value");
         let lvds_i = mmio.write_index(REG_LVDS, expected_lvds).unwrap();
         assert_eq!(
@@ -1258,11 +1306,23 @@ mod tests {
     // --- Tests for issue #8 (live LVDS/PIPECONF/DSPCNTR preservation) ---
 
     #[test]
-    fn lvds_rmw_preserves_firmware_state_single_channel() {
-        // Firmware-style live value: port disabled, dual-channel pairs
-        // powered, 24-bit (A3) mode, dither, border, both polarity bits.
+    fn lvds_rmw_clears_firmware_polarity_for_a_positive_sync_mode() {
+        // The LVDS polarity is derived from the adjusted mode, never
+        // preserved (upstream intel_display.c line 4543 starts `lvds_sync`
+        // at zero, lines 5005-5008 set a bit only for a negative flag,
+        // lines 5009-5020 always reconcile): firmware latches both polarity
+        // bits, the mode declares positive syncs — both bits must end
+        // CLEAR. Firmware-style live value otherwise: port disabled,
+        // dual-channel pairs powered, 24-bit (A3) mode, dither, border.
         // 1280x800@60 solves p2 = 14 (single channel), so the modeset must
-        // clear B0-B3/CLKB and preserve every bit it does not own.
+        // clear B0-B3/CLKB too.
+        let mode = Mode {
+            sync: PanelSync {
+                h: SyncPolarity::Positive,
+                v: SyncPolarity::Positive,
+            },
+            ..Mode::MODE_1280X800_60
+        };
         let seed = LVDS_ENABLE_DITHER
             | LVDS_VSYNC_POLARITY
             | LVDS_HSYNC_POLARITY
@@ -1270,11 +1330,11 @@ mod tests {
             | LVDS_A3_POWER_UP
             | LVDS_CLKB_POWER_UP
             | LVDS_B0B3_POWER_UP;
-        assert_eq!(solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap().p2, 14);
+        assert_eq!(solve_pll(mode.dot_khz).unwrap().p2, 14);
 
         let mut mmio = FakeMmio::new();
         mmio.set_read(REG_LVDS, seed);
-        modeset_pipe_b(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32).expect("modeset");
+        modeset_pipe_b(&mut mmio, &mode, 0xC000_0000, 32).expect("modeset");
 
         let written = mmio.last_write(REG_LVDS).expect("LVDS written");
         // Required bits change: port on, pipe B, A0-A2/CLKA powered,
@@ -1284,23 +1344,62 @@ mod tests {
         assert_eq!(written & LVDS_A0A2_CLKA_POWER_MASK, LVDS_A0A2_CLKA_POWER_UP);
         assert_eq!(written & LVDS_B0B3_POWER_MASK, 0, "p2=14 clears B0-B3");
         assert_eq!(written & LVDS_CLKB_POWER_MASK, 0, "p2=14 clears CLKB");
+        // The derived polarity for a positive/positive mode is zero: both
+        // firmware negative-sync bits are reconciled away, not preserved.
+        assert_eq!(
+            written & (LVDS_HSYNC_POLARITY | LVDS_VSYNC_POLARITY),
+            0,
+            "a positive-sync mode clears firmware polarity bits"
+        );
         // Unrelated firmware bits survive bit-exact.
-        let untouched = LVDS_ENABLE_DITHER
-            | LVDS_VSYNC_POLARITY
-            | LVDS_HSYNC_POLARITY
-            | LVDS_BORDER_ENABLE
-            | LVDS_A3_POWER_MASK;
+        let untouched = LVDS_ENABLE_DITHER | LVDS_BORDER_ENABLE | LVDS_A3_POWER_MASK;
         assert_eq!(written & untouched, seed & untouched);
         // ...and the whole value is exactly the RMW composition: the seeded
-        // dual-channel pair power is cleared because p2 = 14.
+        // dual-channel pair power is cleared because p2 = 14, and the
+        // derived polarity (positive/positive → no bits) replaces the
+        // seeded one.
         assert_eq!(
             written,
             (seed | LVDS_PORT_EN | LVDS_PIPE_B_SELECT | LVDS_A0A2_CLKA_POWER_UP)
-                & !(LVDS_B0B3_POWER_MASK | LVDS_CLKB_POWER_MASK)
+                & !(LVDS_B0B3_POWER_MASK
+                    | LVDS_CLKB_POWER_MASK
+                    | LVDS_HSYNC_POLARITY
+                    | LVDS_VSYNC_POLARITY)
         );
         // The DPLL follows the solved p2: divide-by-7 bit clear.
         let dpll = mmio.last_write(REG_DPLL_B).expect("DPLL written");
         assert_eq!(dpll & DPLL_P2_POST_DIVIDE_7, 0, "p2=14 DPLL bit");
+    }
+
+    #[test]
+    fn lvds_rmw_sets_firmware_polarity_for_a_negative_sync_mode() {
+        // The mirror case (upstream lines 5005-5008: a bit set means a
+        // negative flag): firmware polarity bits clear, the mode declares
+        // negative syncs — both bits must end SET whatever the firmware
+        // had, and the unowned firmware bits still survive.
+        let mode = Mode {
+            sync: PanelSync {
+                h: SyncPolarity::Negative,
+                v: SyncPolarity::Negative,
+            },
+            ..Mode::MODE_1280X800_60
+        };
+        let seed = LVDS_ENABLE_DITHER | LVDS_BORDER_ENABLE | LVDS_A3_POWER_UP;
+        let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_LVDS, seed);
+        modeset_pipe_b(&mut mmio, &mode, 0xC000_0000, 32).expect("modeset");
+
+        let written = mmio.last_write(REG_LVDS).expect("LVDS written");
+        assert_eq!(
+            written & (LVDS_HSYNC_POLARITY | LVDS_VSYNC_POLARITY),
+            LVDS_HSYNC_POLARITY | LVDS_VSYNC_POLARITY,
+            "a negative-sync mode sets both polarity bits regardless of firmware"
+        );
+        assert_eq!(
+            written & (LVDS_ENABLE_DITHER | LVDS_BORDER_ENABLE | LVDS_A3_POWER_MASK),
+            seed,
+            "dither/border/A3 stay as the firmware set them"
+        );
     }
 
     #[test]
@@ -1337,20 +1436,52 @@ mod tests {
     #[test]
     fn compose_lvds_preserves_every_unadjusted_bit() {
         // The modeset adjusts exactly: port enable (31), pipe select (30),
-        // A0-A2/CLKA (9:8), CLKB (5:4), B0-B3 (3:2). Every other bit of the
-        // live value must survive both p2 variants.
+        // A0-A2/CLKA (9:8), CLKB (5:4), B0-B3 (3:2) and the sync-polarity
+        // bits (21/20 — derived from the mode, never preserved). Every
+        // other bit of the live value must survive both p2 variants and
+        // both polarities.
         let adjusted = LVDS_PORT_EN
             | LVDS_PIPE_MASK
             | LVDS_A0A2_CLKA_POWER_MASK
             | LVDS_CLKB_POWER_MASK
-            | LVDS_B0B3_POWER_MASK;
+            | LVDS_B0B3_POWER_MASK
+            | LVDS_HSYNC_POLARITY
+            | LVDS_VSYNC_POLARITY;
         for live in [0u32, u32::MAX, 0x1234_5678, 0x8C20_8BC0] {
             for p2 in [7u32, 14] {
-                let out = compose_lvds(live, p2);
-                assert_eq!(out & !adjusted, live & !adjusted, "live={live:#x} p2={p2}");
-                assert_ne!(out & LVDS_PORT_EN, 0);
-                assert_eq!(out & LVDS_PIPE_MASK, LVDS_PIPE_B_SELECT);
-                assert_eq!(out & LVDS_A0A2_CLKA_POWER_MASK, LVDS_A0A2_CLKA_POWER_UP);
+                for sync in [
+                    PanelSync {
+                        h: SyncPolarity::Positive,
+                        v: SyncPolarity::Positive,
+                    },
+                    PanelSync {
+                        h: SyncPolarity::Negative,
+                        v: SyncPolarity::Negative,
+                    },
+                ] {
+                    let out = compose_lvds(live, p2, &sync);
+                    assert_eq!(out & !adjusted, live & !adjusted, "live={live:#x} p2={p2}");
+                    assert_ne!(out & LVDS_PORT_EN, 0);
+                    assert_eq!(out & LVDS_PIPE_MASK, LVDS_PIPE_B_SELECT);
+                    assert_eq!(out & LVDS_A0A2_CLKA_POWER_MASK, LVDS_A0A2_CLKA_POWER_UP);
+                    // The written polarity is exactly the mode's, not the
+                    // live value's: negative → bit set, positive → clear.
+                    let expected_h = if sync.h == SyncPolarity::Negative {
+                        LVDS_HSYNC_POLARITY
+                    } else {
+                        0
+                    };
+                    let expected_v = if sync.v == SyncPolarity::Negative {
+                        LVDS_VSYNC_POLARITY
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        out & (LVDS_HSYNC_POLARITY | LVDS_VSYNC_POLARITY),
+                        expected_h | expected_v,
+                        "live={live:#x} p2={p2}"
+                    );
+                }
             }
         }
     }

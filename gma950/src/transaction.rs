@@ -287,9 +287,11 @@ pub fn modeset_transactional<M: Mmio>(
     mmio.write32(REG_FP0_B, pll.fp0);
     mmio.write32(REG_DPLL_B, pll.dpll_vco_off);
 
-    // 4) LVDS read-modify-write (lines 4957-5022)
+    // 4) LVDS read-modify-write (lines 4957-5022); the sync polarity is
+    // derived from the adjusted mode (lines 4543 + 5005-5020), not kept
+    // from the live value.
     let lvds_live = mmio.read32(REG_LVDS);
-    let lvds_new = compose_lvds(lvds_live, pll.p2);
+    let lvds_new = compose_lvds(lvds_live, pll.p2, &mode.sync);
     mmio.write32(REG_LVDS, lvds_new);
 
     // 5) DPLL VCO enable (line 5045), then Gen<4 re-write (lines 5062-5068)
@@ -739,9 +741,13 @@ mod tests {
         //
         // MUTATION KILLED: if the transactional LVDS write stops being the
         // read-modify-write composition (e.g. a fixed
-        // PORT_EN|PIPE_B|A0A2|pairs constant), the border/A3/dither/polarity
-        // bits seeded here disappear; if the plane write re-adds
+        // PORT_EN|PIPE_B|A0A2|pairs constant), the border/A3/dither bits
+        // seeded here disappear; if the plane write re-adds
         // DISPPLANE_TRICKLE_FEED_DISABLE, the 0xD900_0000 literal breaks.
+        // The polarity is not part of the preserved set: it is derived from
+        // the adjusted mode (MODE_1280X800_60 declares +hsync/−vsync), so
+        // the seeded HSYNC bit must be reconciled away (upstream lines 4543
+        // + 5005-5020).
         let lvds_seed = crate::LVDS_BORDER_ENABLE
             | crate::LVDS_A3_POWER_UP
             | crate::LVDS_ENABLE_DITHER
@@ -754,12 +760,19 @@ mod tests {
         assert!(matches!(result, ModeSetResult::Success(_)));
 
         let written = mmio.last_write(REG_LVDS).expect("LVDS written");
-        let preserved = crate::LVDS_BORDER_ENABLE
-            | crate::LVDS_A3_POWER_MASK
-            | crate::LVDS_ENABLE_DITHER
-            | crate::LVDS_VSYNC_POLARITY
-            | crate::LVDS_HSYNC_POLARITY;
-        assert_eq!(written & preserved, lvds_seed, "seeded LVDS bits survive");
+        let preserved =
+            crate::LVDS_BORDER_ENABLE | crate::LVDS_A3_POWER_MASK | crate::LVDS_ENABLE_DITHER;
+        assert_eq!(
+            written & preserved,
+            lvds_seed & preserved,
+            "seeded LVDS bits survive"
+        );
+        // The derived polarity for +hsync/−vsync is the VSYNC bit only: the
+        // seeded HSYNC bit is cleared, the VSYNC bit stays.
+        assert_eq!(
+            written & (crate::LVDS_HSYNC_POLARITY | crate::LVDS_VSYNC_POLARITY),
+            crate::LVDS_VSYNC_POLARITY
+        );
         // 1280x800@60 solves p2 = 14, so the dual-channel pairs are cleared.
         assert_eq!(
             written & (crate::LVDS_B0B3_POWER_MASK | crate::LVDS_CLKB_POWER_MASK),

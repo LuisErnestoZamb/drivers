@@ -43,8 +43,10 @@ pub enum SyncPolarity {
 
 /// The sync polarities an LVDS panel mode programs into the LVDS register's
 /// `LVDS_HSYNC_POLARITY` / `LVDS_VSYNC_POLARITY` bits (i915_reg.h lines
-/// 1453-1454; Linux v2.6.39 `intel_display.c` lines 5006-5020 programs the
-/// port polarity from the adjusted mode's flags).
+/// 1453-1454; Linux v2.6.39 `intel_display.c` line 4543 starts `lvds_sync`
+/// at zero, lines 5005-5008 set a bit only for a negative-sync flag and
+/// lines 5009-5020 always reconcile the live register against the derived
+/// value — the port polarity is the adjusted mode's, never the firmware's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelSync {
     pub h: SyncPolarity,
@@ -92,9 +94,10 @@ pub const fn channel_for_dot_khz(dot_khz: u32) -> Option<LvdsChannel> {
 /// preferred/native status and the LVDS channel choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelMode {
-    /// The panel timing line.
+    /// The panel timing line, sync polarity included (`Mode::sync`).
     pub timing: Mode,
-    /// Sync polarity to program into the LVDS port.
+    /// Sync polarity to program into the LVDS port. Mirrors `timing.sync`
+    /// (both come from the same decoded descriptor value).
     pub sync: PanelSync,
     /// `true` when this is the panel's preferred/native mode.
     pub preferred: bool,
@@ -159,9 +162,12 @@ pub enum EdidError {
 /// The first detailed timing descriptor of a base block, decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetailedTiming {
-    /// The timing line derived from the descriptor.
+    /// The timing line derived from the descriptor, sync polarity included
+    /// (`Mode::sync` — the field the modeset's LVDS polarity derivation
+    /// reads).
     pub timing: Mode,
-    /// Sync polarity from the descriptor's `misc` byte.
+    /// Sync polarity from the descriptor's `misc` byte. Mirrors
+    /// `timing.sync` (both are set from the same decoded value).
     pub sync: PanelSync,
     /// Horizontal/vertical borders (descriptor bytes 15/16), reported for
     /// completeness — the Linux parser reads them but does not fold them
@@ -199,7 +205,7 @@ impl EdidBase {
         })?;
         Ok(PanelMode {
             timing: self.detailed.timing,
-            sync: self.detailed.sync,
+            sync: self.detailed.timing.sync,
             preferred: self.preferred,
             channel,
         })
@@ -296,6 +302,23 @@ fn decode_dtd(d: &[u8; 18]) -> Result<DetailedTiming, EdidError> {
     let vsync_offset = ((u32::from(d[11]) & 0x0C) >> 2) | (u32::from(d[10]) >> 4);
     let vsync_width = ((u32::from(d[11]) & 0x03) << 4) | (u32::from(d[10]) & 0x0F);
     let pixel_clock_units = u16::from(d[0]) | (u16::from(d[1]) << 8);
+    // Sync polarity from the misc byte (`DRM_EDID_PT_HSYNC_POSITIVE`/
+    // `DRM_EDID_PT_VSYNC_POSITIVE`, `drm_edid.h` lines 56-57): the bit set
+    // means positive. Computed once — it lives in the adjusted mode (the
+    // modeset derives the LVDS port polarity from `Mode::sync`) and is
+    // mirrored into [`DetailedTiming::sync`] for the flat view.
+    let sync = PanelSync {
+        h: if misc & 0x02 != 0 {
+            SyncPolarity::Positive
+        } else {
+            SyncPolarity::Negative
+        },
+        v: if misc & 0x04 != 0 {
+            SyncPolarity::Positive
+        } else {
+            SyncPolarity::Negative
+        },
+    };
     // Mode-line mapping per drm_mode_detailed: sync start = display +
     // offset (the offset is the front porch), end = start + width, total =
     // display + blank.
@@ -310,21 +333,11 @@ fn decode_dtd(d: &[u8; 18]) -> Result<DetailedTiming, EdidError> {
         vtotal: vactive + vblank,
         // The stored unit is 10 kHz (drm_edid.h line 145).
         dot_khz: u32::from(pixel_clock_units) * 10,
+        sync,
     };
     Ok(DetailedTiming {
         timing,
-        sync: PanelSync {
-            h: if misc & 0x02 != 0 {
-                SyncPolarity::Positive
-            } else {
-                SyncPolarity::Negative
-            },
-            v: if misc & 0x04 != 0 {
-                SyncPolarity::Positive
-            } else {
-                SyncPolarity::Negative
-            },
-        },
+        sync,
         hborder: u32::from(d[15]),
         vborder: u32::from(d[16]),
     })
@@ -420,6 +433,10 @@ mod tests {
                 vsync_end: 804,
                 vtotal: 832,
                 dot_khz: 71_880,
+                sync: PanelSync {
+                    h: SyncPolarity::Positive,
+                    v: SyncPolarity::Negative,
+                },
             }
         );
         assert_eq!(
@@ -429,6 +446,9 @@ mod tests {
                 v: SyncPolarity::Negative,
             }
         );
+        // The adjusted mode carries the polarity the modeset derives the
+        // LVDS port bits from; the flat view is its mirror.
+        assert_eq!(edid.detailed.timing.sync, edid.detailed.sync);
         assert_eq!(edid.detailed.hborder, 0);
         assert_eq!(edid.detailed.vborder, 0);
         // The derived panel mode: 71.88 MHz → single channel, valid.
