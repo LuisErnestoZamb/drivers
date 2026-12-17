@@ -362,9 +362,9 @@ impl Mode {
         vsync_end: 804,   // vsync_start + sync 3
         vtotal: 832,      // per issue #28 example
         dot_khz: 71_885,
-        // Synthetic worked example, not a panel capture: the CVT-default
-        // polarities (+h, −v) — the same mapping the crate's EDID fixture
-        // uses (misc bit 1 set, bit 2 clear → +hsync, −vsync).
+        // Synthetic worked example, not a panel capture: +h/−v, the CVT
+        // reduced-blanking polarity — the same mapping the crate's EDID
+        // fixture uses (misc bit 1 set, bit 2 clear → +hsync, −vsync).
         sync: PanelSync {
             h: SyncPolarity::Positive,
             v: SyncPolarity::Negative,
