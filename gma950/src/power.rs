@@ -406,6 +406,16 @@ mod tests {
             }
             Ok(())
         }
+
+        // The panel sequencer never quiesces scanout; these waits are part
+        // of the required `Mmio` contract, so the fake implements them as
+        // instant success.
+        fn wait_vblank(&mut self) -> Result<(), crate::QuiesceTimeout> {
+            Ok(())
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), crate::QuiesceTimeout> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -635,6 +645,12 @@ mod tests {
                 Err(crate::MmioError::WriteRefused {
                     reg: REG_PP_CONTROL,
                 })
+            }
+            fn wait_vblank(&mut self) -> Result<(), crate::QuiesceTimeout> {
+                Ok(())
+            }
+            fn wait_pipe_off(&mut self) -> Result<(), crate::QuiesceTimeout> {
+                Ok(())
             }
         }
 

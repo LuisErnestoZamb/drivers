@@ -13,8 +13,10 @@
 //! 3. Reads back EVERY programmed register against the exact value the
 //!    transaction wrote
 //! 4. On any failure, restores the snapshot in the upstream disable order
-//!    (plane off → flush → pipe off → scanned-out values → control words
-//!    last), every write verified by readback
+//!    (plane off → flush → bounded vblank wait → pipe off → bounded
+//!    pipe-off wait → scanned-out values → control words last), every
+//!    write verified by readback and every wait bounded — a wait timeout
+//!    fails the restore instead of continuing
 //!
 //! Register sequence follows Linux v2.6.39 intel_crtc_mode_set():
 //! - FP0_B, DPLL_B (VCO off)
@@ -33,10 +35,11 @@
 
 use super::{
     DISPPLANE_SEL_PIPE_B, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio,
-    Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, REG_DPLL_B,
-    REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B,
-    REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B,
-    REG_VSYNC_B, REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
+    Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting,
+    QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE,
+    REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS,
+    REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B, REG_VTOTAL_B, compose_lvds,
+    encode_mode, solve_pll,
 };
 
 /// Snapshot of all registers changed during a modeset, read LIVE.
@@ -132,49 +135,57 @@ impl ModeSnapshot {
         Ok(())
     }
 
-    /// Restore the snapshot in the upstream disable order, verifying every
-    /// write by readback.
+    /// Restore the snapshot in the upstream disable order, quiescing the
+    /// scanout path first and verifying every write by readback.
     ///
-    /// Order (Linux v2.6.39 `intel_display.c`): the scanout path is
-    /// quiesced BEFORE any scanned-out value is touched —
-    /// `intel_disable_plane` clears the plane-enable bit and then re-writes
-    /// the plane's DSPBADDR so the disable latches ("Plane regs are double
-    /// buffered, going from enabled->disabled needs a trigger in order to
-    /// latch. The display address reg provides this.", lines 1608-1619 with
-    /// `intel_flush_display_plane` at lines 1597-1601), and only then is
-    /// the pipe disabled (`intel_disable_pipe`, lines 1538-1562, which
-    /// asserts the planes are disabled first: "Make sure planes won't keep
-    /// trying to pump pixels to us, or we might hang the display."). With
-    /// the plane and pipe off it is safe to restore the stride, base,
-    /// source, timing and clock values — a transient stride/base pair can
-    /// no longer be scanned out. The original control words go back LAST,
-    /// exact (the firmware's enable bits included), in the upstream enable
-    /// order pipe-then-plane (`intel_enable_pipe` lines 1495-1522,
-    /// `intel_enable_plane` lines 1571-1585), so the restored plane never
-    /// runs against an unclocked pipe.
+    /// Order (Linux v2.6.39 `intel_display.c`) — the scanout path is driven
+    /// to a PROVEN hardware-quiescent state before any scanned-out value is
+    /// touched, exactly as upstream does it:
     ///
-    /// Upstream brackets these writes with vblank waits
-    /// (`intel_wait_for_vblank`, `intel_wait_for_pipe_off`). This crate's
-    /// [`Mmio`] trait exposes only 32-bit reads and writes — no scanout
-    /// position, vblank status, or sleep — so the waits cannot be expressed
-    /// here. What this wire logic does instead, and why it is safe:
+    /// 1. `intel_disable_plane` (lines 1608-1621): clear the plane-enable
+    ///    bit (line 1617), re-write DSPBADDR so the double-buffered disable
+    ///    latches (line 1618; `intel_flush_display_plane`, lines 1597-1601:
+    ///    "Plane regs are double buffered, going from enabled->disabled
+    ///    needs a trigger in order to latch. The display address reg
+    ///    provides this."), then `intel_wait_for_vblank` (line 1619) — a
+    ///    BOUNDED wait ([`Mmio::wait_vblank`], [`REG_PIPEBSTAT`] vblank
+    ///    status) proving the disable latched. Upstream waits AFTER the
+    ///    flush: the DSPBADDR write is the trigger that latches the
+    ///    disable, so a wait before it would prove nothing.
+    /// 2. `intel_disable_pipe` (lines 1536-1560): clear the pipe-enable bit
+    ///    (line 1557) — "Make sure planes won't keep trying to pump pixels
+    ///    to us, or we might hang the display." — then
+    ///    `intel_wait_for_pipe_off` (line 1560), a BOUNDED wait
+    ///    ([`Mmio::wait_pipe_off`]). On this pre-Gen4 part upstream does
+    ///    not spin on the vblank bit (a disabled pipe produces no more
+    ///    vblanks); it polls PIPEDSL ([`REG_PIPEBDSL`]) until the scanline
+    ///    settles.
+    /// 3. With plane and pipe proven off it is safe to restore the stride,
+    ///    base, source, timing and clock values — a transient stride/base
+    ///    pair can no longer be scanned out. The original control words go
+    ///    back LAST, exact (the firmware's enable bits included), in the
+    ///    upstream enable order pipe-then-plane (`intel_enable_pipe` lines
+    ///    1495-1522, `intel_enable_plane` lines 1571-1585), so the restored
+    ///    plane never runs against an unclocked pipe.
     ///
-    /// - every write stays in the upstream order and is verified by
-    ///   readback, so a refused or mislatched write fails the restore
-    ///   instead of passing silently;
-    /// - the disables (plane, then pipe) happen strictly before any
-    ///   stride/base/source/timing/clock value changes, so no transient
-    ///   value is ever presented to an enabled scanout;
-    /// - the inter-write hardware latency (vblank boundaries, pipe spin
-    ///   down) is owned by the real MMIO layer / kernel-side consumer — the
-    ///   same split the forward sequence documents for its
-    ///   `udelay`/`POSTING_READ` waits.
+    /// The quiescence contract is ENFORCED BY THE API, not delegated:
+    /// every [`Mmio`] implementor must provide [`Mmio::wait_vblank`] and
+    /// [`Mmio::wait_pipe_off`] (no default no-op impls), each polling the
+    /// real status register with a bounded iteration cap. A wait that
+    /// exceeds its cap returns
+    /// [`QuiesceTimeout`]`{ stage }`, which this restore maps to
+    /// [`RestoreError::Quiesce`] and STOPS on: with the plane or pipe
+    /// possibly still scanning, no scanned-out value may move, and no
+    /// "continue anyway" path exists. (Upstream bounds the same waits at
+    /// 50 ms / 100 ms; the cap and the inter-poll delay are owned by the
+    /// implementor — the same split the forward sequence documents for its
+    /// `udelay`/`POSTING_READ` waits.)
     ///
     /// Note: even a rollback of a barely-started transaction quiesces and
     /// re-enables the scanout path if the firmware had it running; the end
     /// state is still the exact captured firmware state.
     pub fn restore<M: Mmio>(&self, mmio: &mut M) -> RestoreResult {
-        // 1) Plane off (intel_disable_plane, v2.6.39 lines 1608-1619) —
+        // 1) Plane off (intel_disable_plane, v2.6.39 lines 1608-1621) —
         //    only when it is enabled; upstream returns early otherwise.
         let dspcntr_live = mmio.read32(REG_DSPBCNTR);
         if dspcntr_live & DSPCNTR_ENABLE != 0 {
@@ -190,9 +201,14 @@ impl ModeSnapshot {
             //    original base is restored below, after the quiesce.
             let base_live = mmio.read32(REG_DSPBADDR);
             Self::put(mmio, REG_DSPBADDR, base_live, RestoreError::PlaneFlush)?;
+            // 3) Bounded vblank wait (intel_wait_for_vblank, called at
+            //    line 1619): proves the disable latched before the pipe —
+            //    and later the scanned-out values — are touched. A timeout
+            //    STOPS the restore (fail-closed).
+            mmio.wait_vblank().map_err(RestoreError::Quiesce)?;
         }
 
-        // 3) Pipe off (intel_disable_pipe, v2.6.39 lines 1538-1562) —
+        // 4) Pipe off (intel_disable_pipe, v2.6.39 lines 1536-1560) —
         //    only when enabled; upstream returns early otherwise.
         let pipeconf_live = mmio.read32(REG_PIPEBCONF);
         if pipeconf_live & PIPECONF_ENABLE != 0 {
@@ -202,20 +218,27 @@ impl ModeSnapshot {
                 pipeconf_live & !PIPECONF_ENABLE,
                 RestoreError::PipeOff,
             )?;
+            // 5) Bounded pipe-off wait (intel_wait_for_pipe_off, called at
+            //    line 1560): on this pre-Gen4 part upstream waits for the
+            //    PIPEDSL scanline to settle, since a disabled pipe
+            //    produces no more vblanks. A timeout STOPS the restore —
+            //    the pipe may still be pumping pixels.
+            mmio.wait_pipe_off().map_err(RestoreError::Quiesce)?;
         }
 
-        // 4) Stride, then base — the plane is disabled and flushed, so a
-        //    transient stride/base pair cannot be scanned out. DSPBADDR
-        //    latches the plane on Gen3.
+        // 6) Stride, then base — the plane is disabled, flushed and
+        //    vblank-proven off, and the pipe is proven off, so a transient
+        //    stride/base pair cannot be scanned out. DSPBADDR latches the
+        //    plane on Gen3.
         Self::put(mmio, REG_DSPBSTRIDE, self.stride, RestoreError::Stride)?;
         Self::put(mmio, REG_DSPBADDR, self.fb_base, RestoreError::Base)?;
 
-        // 5) Source/size registers, reverse of the forward order.
+        // 7) Source/size registers, reverse of the forward order.
         Self::put(mmio, REG_PIPEBSRC, self.pipesrc, RestoreError::DspSizePipe)?;
         Self::put(mmio, REG_DSPBPOS, self.dspbpos, RestoreError::DspSizePipe)?;
         Self::put(mmio, REG_DSPBSIZE, self.dspsize, RestoreError::DspSizePipe)?;
 
-        // 6) Pipe timings, reverse of the forward order (V then H).
+        // 8) Pipe timings, reverse of the forward order (V then H).
         Self::put(mmio, REG_VSYNC_B, self.vsync, RestoreError::Timings)?;
         Self::put(mmio, REG_VBLANK_B, self.vblank, RestoreError::Timings)?;
         Self::put(mmio, REG_VTOTAL_B, self.vtotal, RestoreError::Timings)?;
@@ -223,7 +246,7 @@ impl ModeSnapshot {
         Self::put(mmio, REG_HBLANK_B, self.hblank, RestoreError::Timings)?;
         Self::put(mmio, REG_HTOTAL_B, self.htotal, RestoreError::Timings)?;
 
-        // 7) Clock and port, reverse of the forward order. FP1 is restored
+        // 9) Clock and port, reverse of the forward order. FP1 is restored
         //    from its OWN captured value: the modeset writes FP1 = FP0, so
         //    restoring FP0 into FP1 would replace the firmware's reduced
         //    clock with the new one.
@@ -232,7 +255,7 @@ impl ModeSnapshot {
         Self::put(mmio, REG_DPLL_B, self.dpll, RestoreError::Dpll)?;
         Self::put(mmio, REG_FP0_B, self.fp0, RestoreError::Fp0)?;
 
-        // 8) Original control words LAST, exact captured values — the
+        // 10) Original control words LAST, exact captured values — the
         //    firmware's enable bits are restored as they were, never
         //    cleared. Upstream's enable order is pipe first, plane second
         //    (intel_enable_pipe lines 1495-1522, called at
@@ -254,15 +277,23 @@ pub type RestoreResult = Result<(), RestoreError>;
 
 /// Error from restore operation.
 ///
-/// Every variant covers both the write and its readback verification: a
-/// refused write and a register that read back differently are both a
-/// failed restore.
+/// Every write variant covers both the write and its readback
+/// verification: a refused write and a register that read back differently
+/// are both a failed restore. The [`RestoreError::Quiesce`] variant is a
+/// different refusal shape: a bounded quiescence wait never reached the
+/// waited hardware state, so the restore stopped before the first
+/// scanned-out value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreError {
     /// The plane-enable clear (or its readback) failed.
     PlaneOff,
     /// The plane-flush write through DSPBADDR failed.
     PlaneFlush,
+    /// A bounded quiescence wait timed out (`wait_vblank` or
+    /// `wait_pipe_off`): the scanout path may still be running, so the
+    /// restore stopped BEFORE touching any scanned-out value — never
+    /// "continue anyway". The [`QuiesceTimeout`] names the stage.
+    Quiesce(QuiesceTimeout),
     /// The pipe-enable clear (or its readback) failed.
     PipeOff,
     /// Failed to write (or read back) the stride.
@@ -368,10 +399,13 @@ fn readback_failure(reg: u32) -> ModeSetResult {
 /// 11. Read back every programmed register against the exact written value
 ///
 /// On any failure after the first write, restore the snapshot in the
-/// upstream disable order and report the failure — or, when the rollback
-/// itself fails, [`ModeSetResult::RestoreFailed`]. A write the backend
-/// refuses aborts the sequence immediately into rollback: a dropped write
-/// must never surface as success.
+/// upstream disable order (bounded quiescence waits included — a wait
+/// timeout fails the rollback as
+/// [`ModeSetResult::RestoreFailed`]`(`[`RestoreError::Quiesce`]`)`) and
+/// report the failure — or, when the rollback itself fails,
+/// [`ModeSetResult::RestoreFailed`]. A write the backend refuses aborts
+/// the sequence immediately into rollback: a dropped write must never
+/// surface as success.
 pub fn modeset_transactional<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
@@ -648,11 +682,15 @@ mod tests {
     use super::*;
     use crate::FakeMmio;
     use crate::MmioError;
+    use crate::QuiesceStage;
+    use crate::WaitOp;
     use alloc::vec::Vec;
 
     /// A full firmware seed: distinct FP0/FP1, a VCO-off DPLL and pipe- AND
     /// plane-enabled control words — exactly the live state a rollback must
-    /// be able to put back.
+    /// be able to put back. EVERY snapshot register carries its own distinct
+    /// nonzero value, so the exact-sequence test fails on any cross-wiring
+    /// of captured values, not just on missing writes.
     const SEED: SeedState = SeedState {
         fp0: 0x0002_0D07,
         // Deliberately different from fp0: a restore that writes FP0 into
@@ -661,8 +699,17 @@ mod tests {
         dpll: 0x0001_0000, // VCO off
         lvds: 0x8000_8C00, // port on + border (arbitrary live bits)
         htotal: 0x059F_04FF,
+        hblank: 0x053F_049F,
+        hsync: 0x053B_0513,
+        vtotal: 0x033F_031F,
+        vblank: 0x032F_031F,
+        vsync: 0x0323_0320,
+        dspsize: 0x031F_04FF,
+        dspbpos: 0x0000_001A,
+        pipesrc: 0x04FF_031F,
         pipeconf: 0x8000_4010, // PIPECONF_ENABLE set
         dspcntr: 0x8000_0A00,  // DSPCNTR_ENABLE set
+        stride: 0x0000_1400,
         fb: 0x4000_0000,
     };
 
@@ -673,8 +720,17 @@ mod tests {
         dpll: u32,
         lvds: u32,
         htotal: u32,
+        hblank: u32,
+        hsync: u32,
+        vtotal: u32,
+        vblank: u32,
+        vsync: u32,
+        dspsize: u32,
+        dspbpos: u32,
+        pipesrc: u32,
         pipeconf: u32,
         dspcntr: u32,
+        stride: u32,
         fb: u32,
     }
 
@@ -686,8 +742,17 @@ mod tests {
         mmio.set_read(REG_DPLL_B, SEED.dpll);
         mmio.set_read(REG_LVDS, SEED.lvds);
         mmio.set_read(REG_HTOTAL_B, SEED.htotal);
+        mmio.set_read(REG_HBLANK_B, SEED.hblank);
+        mmio.set_read(REG_HSYNC_B, SEED.hsync);
+        mmio.set_read(REG_VTOTAL_B, SEED.vtotal);
+        mmio.set_read(REG_VBLANK_B, SEED.vblank);
+        mmio.set_read(REG_VSYNC_B, SEED.vsync);
+        mmio.set_read(REG_DSPBSIZE, SEED.dspsize);
+        mmio.set_read(REG_DSPBPOS, SEED.dspbpos);
+        mmio.set_read(REG_PIPEBSRC, SEED.pipesrc);
         mmio.set_read(REG_PIPEBCONF, SEED.pipeconf);
         mmio.set_read(REG_DSPBCNTR, SEED.dspcntr);
+        mmio.set_read(REG_DSPBSTRIDE, SEED.stride);
         mmio.set_read(REG_DSPBADDR, SEED.fb);
         mmio
     }
@@ -729,6 +794,12 @@ mod tests {
         fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
             self.inner.write32(reg, value)
         }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
     }
 
     /// Fake MMIO that refuses writes to one register — either every write
@@ -751,6 +822,101 @@ mod tests {
                 return Err(MmioError::WriteRefused { reg });
             }
             self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
+    }
+
+    /// Events recorded by [`SequenceMmio`], in program order: every write
+    /// the restore makes AND every quiescence wait it calls. Separate
+    /// write/wait logs cannot show where a wait ran, so the exact-sequence
+    /// assertion needs one interleaved log.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        Write { reg: u32, value: u32 },
+        WaitVblank,
+        WaitPipeOff,
+    }
+
+    /// A FakeMmio that records writes and quiescence waits into one
+    /// program-order event log, so a test can assert the restore's exact
+    /// sequence (waits included), not just counts.
+    struct SequenceMmio {
+        inner: FakeMmio,
+        events: Vec<Event>,
+    }
+
+    impl SequenceMmio {
+        fn new() -> Self {
+            Self {
+                inner: seeded_mmio(),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Mmio for SequenceMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            self.events.push(Event::Write { reg, value });
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.events.push(Event::WaitVblank);
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.events.push(Event::WaitPipeOff);
+            self.inner.wait_pipe_off()
+        }
+    }
+
+    /// A FakeMmio with a scripted quiescence-timeout: the named wait
+    /// exhausts its bounded cap (modelled as an immediate
+    /// [`QuiesceTimeout`]), everything else behaves like the seed fake.
+    struct TimeoutMmio {
+        inner: FakeMmio,
+        /// The wait that fails.
+        fail: WaitOp,
+    }
+
+    impl TimeoutMmio {
+        fn new(fail: WaitOp) -> Self {
+            Self {
+                inner: seeded_mmio(),
+                fail,
+            }
+        }
+    }
+
+    impl Mmio for TimeoutMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            if self.fail == WaitOp::Vblank {
+                return Err(QuiesceTimeout {
+                    stage: QuiesceStage::Vblank,
+                });
+            }
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            if self.fail == WaitOp::PipeOff {
+                return Err(QuiesceTimeout {
+                    stage: QuiesceStage::PipeOff,
+                });
+            }
+            self.inner.wait_pipe_off()
         }
     }
 
@@ -957,31 +1123,208 @@ mod tests {
     }
 
     #[test]
-    fn restore_writes_in_reverse_order() {
-        // Create a snapshot from live state
-        let mut mmio = FakeMmio::new();
-        mmio.set_read(REG_LVDS, 0xABCDEF00);
-        mmio.set_read(REG_PIPEBCONF, 0x12345678);
-        mmio.set_read(REG_DPLL_B, 0x00010000);
-
-        let mode = Mode::MODE_1280X800_60;
-        let fb = 0xC000_0000u32;
-
-        // Run a successful transaction to leave writes on the fake
-        let _ = modeset_transactional(&mut mmio, &mode, fb, 32);
-
-        // Now create a snapshot and restore it
+    fn restore_write_sequence_is_exact() {
+        // LOW fix: the old `restore_writes_in_reverse_order` only counted
+        // writes, so reordering or dropping steps passed silently. This
+        // asserts the restore's ENTIRE program order — every write with
+        // its exact captured value, and every bounded quiescence wait in
+        // its upstream slot.
+        //
+        // Upstream slots (v2.6.39 intel_display.c): intel_disable_plane =
+        // disable write (1617) → DSPBADDR flush (1618) → wait_for_vblank
+        // (1619); intel_disable_pipe = disable write (1557) →
+        // wait_for_pipe_off (1560); then the scanned-out values (stride →
+        // base → source/size → timings V→H → clock/port), control words
+        // LAST (pipe, then plane).
+        let mut mmio = SequenceMmio::new();
         let snapshot = ModeSnapshot::read(&mut mmio);
-
-        // Record the restore writes
-        let before_count = mmio.writes.len();
 
         let result = snapshot.restore(&mut mmio);
         assert!(result.is_ok());
 
-        // Verify restore writes happened (reverse order)
-        let after_count = mmio.writes.len();
-        assert!(after_count > before_count || before_count == 0);
+        let expected = [
+            Event::Write {
+                reg: REG_DSPBCNTR,
+                value: SEED.dspcntr & !DSPCNTR_ENABLE,
+            },
+            Event::Write {
+                reg: REG_DSPBADDR,
+                value: SEED.fb, // the flush re-writes the live base
+            },
+            Event::WaitVblank,
+            Event::Write {
+                reg: REG_PIPEBCONF,
+                value: SEED.pipeconf & !PIPECONF_ENABLE,
+            },
+            Event::WaitPipeOff,
+            Event::Write {
+                reg: REG_DSPBSTRIDE,
+                value: SEED.stride,
+            },
+            Event::Write {
+                reg: REG_DSPBADDR,
+                value: SEED.fb,
+            },
+            Event::Write {
+                reg: REG_PIPEBSRC,
+                value: SEED.pipesrc,
+            },
+            Event::Write {
+                reg: REG_DSPBPOS,
+                value: SEED.dspbpos,
+            },
+            Event::Write {
+                reg: REG_DSPBSIZE,
+                value: SEED.dspsize,
+            },
+            Event::Write {
+                reg: REG_VSYNC_B,
+                value: SEED.vsync,
+            },
+            Event::Write {
+                reg: REG_VBLANK_B,
+                value: SEED.vblank,
+            },
+            Event::Write {
+                reg: REG_VTOTAL_B,
+                value: SEED.vtotal,
+            },
+            Event::Write {
+                reg: REG_HSYNC_B,
+                value: SEED.hsync,
+            },
+            Event::Write {
+                reg: REG_HBLANK_B,
+                value: SEED.hblank,
+            },
+            Event::Write {
+                reg: REG_HTOTAL_B,
+                value: SEED.htotal,
+            },
+            Event::Write {
+                reg: REG_FP1_B,
+                value: SEED.fp1,
+            },
+            Event::Write {
+                reg: REG_LVDS,
+                value: SEED.lvds,
+            },
+            Event::Write {
+                reg: REG_DPLL_B,
+                value: SEED.dpll,
+            },
+            Event::Write {
+                reg: REG_FP0_B,
+                value: SEED.fp0,
+            },
+            Event::Write {
+                reg: REG_PIPEBCONF,
+                value: SEED.pipeconf,
+            },
+            Event::Write {
+                reg: REG_DSPBCNTR,
+                value: SEED.dspcntr,
+            },
+        ];
+        assert_eq!(mmio.events, expected);
+        // The fake's own wait log agrees with the interleaved sequence.
+        assert_eq!(mmio.inner.waits, [WaitOp::Vblank, WaitOp::PipeOff]);
+        // The end state is the exact firmware state.
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+    }
+
+    #[test]
+    fn vblank_wait_timeout_stops_restore_before_value_writes() {
+        // A wait_vblank timeout must fail the restore with
+        // RestoreError::Quiesce and must NOT continue into the pipe
+        // disable or any scanned-out value write: with the plane possibly
+        // still scanning, moving stride/base/timing/clock is exactly the
+        // transient-value bug the quiescence exists to prevent.
+        // MUTATION KILLED: a "continue anyway" path (or a swallowed
+        // timeout) reaches the value writes and fails the register asserts.
+        let mut mmio = TimeoutMmio::new(WaitOp::Vblank);
+        let snapshot = ModeSnapshot::read(&mut mmio);
+
+        let result = snapshot.restore(&mut mmio);
+        assert_eq!(
+            result,
+            Err(RestoreError::Quiesce(QuiesceTimeout {
+                stage: QuiesceStage::Vblank
+            }))
+        );
+
+        // Only the plane disable + its DSPBADDR flush landed: the pipe was
+        // never disabled and NO scanned-out value register was touched.
+        let regs: Vec<u32> = mmio.inner.writes.iter().map(|w| w.reg).collect();
+        assert_eq!(regs, [REG_DSPBCNTR, REG_DSPBADDR]);
+        assert_eq!(
+            mmio.inner.read32(REG_PIPEBCONF),
+            SEED.pipeconf,
+            "the pipe was never disabled after the timeout"
+        );
+        assert_eq!(mmio.inner.read32(REG_DSPBSTRIDE), SEED.stride);
+        assert_eq!(mmio.inner.read32(REG_HTOTAL_B), SEED.htotal);
+    }
+
+    #[test]
+    fn pipe_off_wait_timeout_stops_restore_before_value_writes() {
+        // A wait_pipe_off timeout must fail the restore with
+        // RestoreError::Quiesce and must NOT continue into the value
+        // writes: the pipe may still be pumping pixels.
+        let mut mmio = TimeoutMmio::new(WaitOp::PipeOff);
+        let snapshot = ModeSnapshot::read(&mut mmio);
+
+        let result = snapshot.restore(&mut mmio);
+        assert_eq!(
+            result,
+            Err(RestoreError::Quiesce(QuiesceTimeout {
+                stage: QuiesceStage::PipeOff
+            }))
+        );
+
+        // The plane quiesce completed (disable + flush + vblank wait) and
+        // the pipe disable write landed — but NO scanned-out value register
+        // was touched.
+        let regs: Vec<u32> = mmio.inner.writes.iter().map(|w| w.reg).collect();
+        assert_eq!(regs, [REG_DSPBCNTR, REG_DSPBADDR, REG_PIPEBCONF]);
+        assert_eq!(mmio.inner.read32(REG_DSPBSTRIDE), SEED.stride);
+        assert_eq!(mmio.inner.read32(REG_HTOTAL_B), SEED.htotal);
+    }
+
+    #[test]
+    fn restore_skips_waits_when_scanout_already_off() {
+        // Firmware with pipe AND plane disabled: upstream returns early
+        // from both intel_disable_plane (line 1613) and intel_disable_pipe
+        // (line 1550) — no disable writes, no quiescence waits; the values
+        // are still restored.
+        let mut mmio = seeded_mmio();
+        let pipeconf_off = SEED.pipeconf & !PIPECONF_ENABLE;
+        let dspcntr_off = SEED.dspcntr & !DSPCNTR_ENABLE;
+        mmio.set_read(REG_PIPEBCONF, pipeconf_off);
+        mmio.set_read(REG_DSPBCNTR, dspcntr_off);
+
+        let snapshot = ModeSnapshot::read(&mut mmio);
+        snapshot.restore(&mut mmio).expect("restore succeeds");
+
+        // No quiescence wait ran at all. The DISABLE writes are skipped
+        // (upstream's early returns): the first write is the stride value,
+        // not a control word. The final control-word restore still runs —
+        // it must, the end state is the exact firmware state — so the LAST
+        // two writes are the control words (pipe, then plane).
+        assert!(mmio.waits.is_empty());
+        assert_eq!(mmio.writes[0].reg, REG_DSPBSTRIDE);
+        assert!(
+            !mmio.writes[..mmio.writes.len() - 2]
+                .iter()
+                .any(|w| w.reg == REG_PIPEBCONF || w.reg == REG_DSPBCNTR)
+        );
+        assert_eq!(mmio.writes[mmio.writes.len() - 2].reg, REG_PIPEBCONF);
+        assert_eq!(mmio.writes[mmio.writes.len() - 1].reg, REG_DSPBCNTR);
+        // Every captured value still round-trips.
+        assert_eq!(mmio.read32(REG_DSPBSTRIDE), SEED.stride);
+        assert_eq!(mmio.read32(REG_HTOTAL_B), SEED.htotal);
+        assert_eq!(mmio.read32(REG_FP0_B), SEED.fp0);
     }
 
     #[test]

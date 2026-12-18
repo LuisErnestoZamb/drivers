@@ -351,6 +351,12 @@ mod tests {
         fn write32(&mut self, _reg: u32, _value: u32) -> Result<(), crate::MmioError> {
             unreachable!("the probe must never write");
         }
+        fn wait_vblank(&mut self) -> Result<(), crate::QuiesceTimeout> {
+            unreachable!("the read-only probe must never wait");
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), crate::QuiesceTimeout> {
+            unreachable!("the read-only probe must never wait");
+        }
     }
 
     #[test]

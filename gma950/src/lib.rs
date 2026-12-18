@@ -74,8 +74,34 @@ pub enum MmioError {
     WriteRefused { reg: u32 },
 }
 
-/// 32-bit MMIO register access (BAR0). Real impl does volatile read/write;
-/// tests supply a fake.
+/// Which bounded quiescence wait timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuiesceStage {
+    /// [`Mmio::wait_vblank`] exhausted its iteration cap without a vertical
+    /// blank arriving.
+    Vblank,
+    /// [`Mmio::wait_pipe_off`] exhausted its iteration cap without the pipe
+    /// stopping its scanout.
+    PipeOff,
+}
+
+/// A bounded quiescence wait failed: the iteration cap expired before the
+/// hardware reached the waited state.
+///
+/// This is the error type of [`Mmio::wait_vblank`] and
+/// [`Mmio::wait_pipe_off`]. A timeout means the scanout path may still be
+/// running, so callers must treat it as a hard failure — the transactional
+/// restore maps it to [`crate::RestoreError::Quiesce`] and STOPS instead of
+/// touching scanned-out values. There is deliberately no "continue anyway"
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuiesceTimeout {
+    /// The wait that timed out.
+    pub stage: QuiesceStage,
+}
+
+/// 32-bit MMIO register access (BAR0) plus the bounded quiescence waits.
+/// Real impl does volatile read/write; tests supply a fake.
 ///
 /// Writes are fallible BY CONTRACT: a backend that cannot perform the write
 /// must return [`MmioError`] instead of silently dropping the value. A
@@ -83,9 +109,53 @@ pub enum MmioError {
 /// DPLL that already had the VCO bit set), which let the transactional
 /// modeset report success over a register it never wrote — so the
 /// transaction aborts and rolls back on the first refusal.
+///
+/// The quiescence waits are REQUIRED BY CONTRACT (no default bodies, no
+/// no-op fallbacks): every implementor must provide
+/// [`Mmio::wait_vblank`] and [`Mmio::wait_pipe_off`], because the
+/// transactional restore cannot prove the scanout path stopped without
+/// them. An implementor that returns `Ok` without the hardware condition
+/// (or spins without a cap) breaks the fail-closed restore.
 pub trait Mmio {
     fn read32(&mut self, reg: u32) -> u32;
     fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError>;
+
+    /// Wait, bounded, for a vertical blank on pipe B, so a double-buffered
+    /// plane change can be proven latched.
+    ///
+    /// Linux v2.6.39 `intel_display.c` `intel_wait_for_vblank` (lines
+    /// 989-1009): clear the sticky vblank status first (`I915_WRITE(stat,
+    /// I915_READ(stat) | PIPE_VBLANK_INTERRUPT_STATUS)` — write-1-to-clear,
+    /// so a stale bit latched BEFORE the preceding disable write cannot
+    /// satisfy the wait), then wait for the status to set again. The
+    /// status register is PIPEBSTAT ([`REG_PIPEBSTAT`], 0x71024) bit 1
+    /// ([`PIPEBSTAT_VBLANK_INTERRUPT_STATUS`] /
+    /// [`pipebstat_vblank_pending`]).
+    ///
+    /// # Contract (fail-closed)
+    ///
+    /// - poll the REAL status register through this backend, with a
+    ///   bounded iteration cap (upstream bounds the wait at 50 ms);
+    /// - on cap expiry return
+    ///   `Err(QuiesceTimeout { stage: QuiesceStage::Vblank })` — never
+    ///   spin unbounded, never return `Ok` without the hardware condition;
+    /// - the inter-poll delay (`udelay`) is owned by this backend: this
+    ///   trait deliberately exposes no sleep primitive.
+    fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout>;
+
+    /// Wait, bounded, for pipe B to stop scanning out.
+    ///
+    /// Linux v2.6.39 `intel_display.c` `intel_wait_for_pipe_off` (lines
+    /// 1034-1062): on this pre-Gen4 part (945GM/Gen3) upstream does NOT
+    /// spin on the vblank bit — "we can't wait for vblank in the usual
+    /// way ... since we won't actually see an interrupt when the pipe is
+    /// disabled" — it polls PIPEDSL ([`REG_PIPEBDSL`], 0x71000, decoded
+    /// with [`pipedsl_line`] / [`DSL_LINEMASK`]) until the display line
+    /// SETTLES, bounded at 100 ms with an inter-poll delay.
+    ///
+    /// Same bounded contract as [`Mmio::wait_vblank`], with
+    /// `QuiesceStage::PipeOff` on expiry.
+    fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout>;
 }
 
 // --- Pipe B / plane B register offsets (Gen3, Intel PRM / i915_reg.h) ---
@@ -97,7 +167,14 @@ pub const REG_VBLANK_B: u32 = 0x61010;
 pub const REG_VSYNC_B: u32 = 0x61014;
 pub const REG_PIPEBSRC: u32 = 0x6101C;
 pub const REG_PIPEBCONF: u32 = 0x71008;
+/// Pipe B status register: sticky vblank/underrun/etc. status bits.
+/// Linux v2.6.39 `i915_reg.h` line 2607 (`_PIPEBSTAT 0x71024`); read by
+/// [`Mmio::wait_vblank`]'s bounded poll.
 pub const REG_PIPEBSTAT: u32 = 0x71024;
+/// Pipe B display line (scanline) counter register. Linux v2.6.39
+/// `i915_reg.h` line 2605 (`_PIPEBDSL 0x71000`); read by
+/// [`Mmio::wait_pipe_off`]'s bounded poll until the line settles.
+pub const REG_PIPEBDSL: u32 = 0x71000;
 pub const REG_DSPBCNTR: u32 = 0x71180;
 pub const REG_DSPBADDR: u32 = 0x71184;
 pub const REG_DSPBSTRIDE: u32 = 0x71188;
@@ -107,6 +184,28 @@ pub const REG_FP0_B: u32 = 0x06048;
 pub const REG_FP1_B: u32 = 0x0604C;
 pub const REG_DPLL_B: u32 = 0x06018;
 pub const REG_LVDS: u32 = 0x61180;
+
+/// PIPEBSTAT bit 1 — vertical blank status, latched each vblank,
+/// write-1-to-clear. Linux v2.6.39 `i915_reg.h` line 2322
+/// (`PIPE_VBLANK_INTERRUPT_STATUS (1UL<<1)`, shared by PIPEASTAT/PIPEBSTAT).
+pub const PIPEBSTAT_VBLANK_INTERRUPT_STATUS: u32 = 1 << 1;
+/// Active scanline field of a PIPEDSL read. Linux v2.6.39 `i915_reg.h`
+/// line 2267 (`DSL_LINEMASK 0x00000fff`).
+pub const DSL_LINEMASK: u32 = 0x0000_0fff;
+
+/// Poll predicate for [`Mmio::wait_vblank`]: does a [`REG_PIPEBSTAT`] read
+/// report a latched vertical blank? (Upstream first writes the bit back to
+/// clear the sticky status, then waits for it to set again.)
+pub const fn pipebstat_vblank_pending(stat: u32) -> bool {
+    stat & PIPEBSTAT_VBLANK_INTERRUPT_STATUS != 0
+}
+
+/// Poll predicate for [`Mmio::wait_pipe_off`] on this pre-Gen4 part: the
+/// active scanline of a [`REG_PIPEBDSL`] read. An implementor samples it
+/// repeatedly and treats an unchanged line (a settled scanout) as pipe-off.
+pub const fn pipedsl_line(dsl: u32) -> u32 {
+    dsl & DSL_LINEMASK
+}
 
 /// DPLL bits (Gen3).
 pub const DPLL_VCO_ENABLE: u32 = 1 << 31;
@@ -546,10 +645,27 @@ pub struct WriteOp {
     pub value: u32,
 }
 
-/// A fake MMIO that records writes and serves reads from a small register file.
+/// Recorded quiescence wait, in program order — the fake's log of
+/// [`Mmio::wait_vblank`] / [`Mmio::wait_pipe_off`] calls, so tests can pin
+/// WHERE in the restore sequence the waits run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOp {
+    /// [`Mmio::wait_vblank`] was called.
+    Vblank,
+    /// [`Mmio::wait_pipe_off`] was called.
+    PipeOff,
+}
+
+/// A fake MMIO that records writes and waits and serves reads from a small
+/// register file.
 pub struct FakeMmio {
     pub writes: Vec<WriteOp>,
     reads: Vec<(u32, u32)>,
+    /// Quiescence waits in program order. The default model is instant
+    /// success (the hardware is always already quiesced); a test that needs
+    /// a scripted timeout wraps this fake and returns
+    /// [`QuiesceTimeout`] from the wait it wants to fail.
+    pub waits: Vec<WaitOp>,
 }
 
 impl FakeMmio {
@@ -557,6 +673,7 @@ impl FakeMmio {
         Self {
             writes: Vec::new(),
             reads: Vec::new(),
+            waits: Vec::new(),
         }
     }
     pub fn set_read(&mut self, reg: u32, value: u32) {
@@ -596,6 +713,17 @@ impl Mmio for FakeMmio {
         // keep a readable view of the last written value
         self.reads.push((reg, value));
         self.writes.push(WriteOp { reg, value });
+        Ok(())
+    }
+    // Default model: instant success (the modeled hardware is always
+    // already quiesced), recorded so tests can assert the wait sequence.
+    // A scripted-timeout case wraps this fake — see the transaction tests.
+    fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+        self.waits.push(WaitOp::Vblank);
+        Ok(())
+    }
+    fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+        self.waits.push(WaitOp::PipeOff);
         Ok(())
     }
 }
@@ -1625,6 +1753,12 @@ mod tests {
         fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
             self.inner.write32(reg, value)
         }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
     }
 
     #[test]
@@ -1660,5 +1794,26 @@ mod tests {
             0xD900_0000 | MARKER,
             "fresh+enable+pixel format, merged with the live marker bit"
         );
+    }
+
+    #[test]
+    fn quiesce_status_constants_match_upstream() {
+        // The status registers and bits the bounded quiescence waits poll,
+        // pinned against Linux v2.6.39 i915_reg.h: _PIPEBDSL 0x71000 (line
+        // 2605), _PIPEBSTAT 0x71024 (line 2607),
+        // PIPE_VBLANK_INTERRUPT_STATUS (1UL<<1) (line 2322),
+        // DSL_LINEMASK 0x00000fff (line 2267).
+        assert_eq!(REG_PIPEBDSL, 0x71000);
+        assert_eq!(REG_PIPEBSTAT, 0x71024);
+        assert_eq!(PIPEBSTAT_VBLANK_INTERRUPT_STATUS, 1 << 1);
+        assert_eq!(DSL_LINEMASK, 0x0000_0fff);
+        // Poll predicates decode real-shaped register reads.
+        assert!(pipebstat_vblank_pending(PIPEBSTAT_VBLANK_INTERRUPT_STATUS));
+        assert!(!pipebstat_vblank_pending(0));
+        assert!(!pipebstat_vblank_pending(1 << 31));
+        assert_eq!(pipedsl_line(0x0ABC_1234), 0x0234);
+        assert_eq!(pipedsl_line(DSL_LINEMASK), DSL_LINEMASK);
+        // The wait stages are distinguishable: a timeout names its wait.
+        assert_ne!(QuiesceStage::Vblank, QuiesceStage::PipeOff);
     }
 }
