@@ -10,7 +10,8 @@
 //!    merged into the snapshot
 //! 2. Executes the modeset sequence, aborting into rollback on the first
 //!    refused write
-//! 3. Reads back DPLL/pipe/plane state for verification
+//! 3. Reads back EVERY programmed register against the exact value the
+//!    transaction wrote
 //! 4. On any failure, restores the snapshot in the upstream disable order
 //!    (plane off → flush → pipe off → scanned-out values → control words
 //!    last), every write verified by readback
@@ -31,11 +32,11 @@
 #![allow(dead_code)]
 
 use super::{
-    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA,
-    DSPCNTR_ENABLE, Mmio, Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION,
-    PllSetting, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE,
-    REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF,
-    REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B, REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
+    DISPPLANE_SEL_PIPE_B, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio,
+    Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, REG_DPLL_B,
+    REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B,
+    REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B,
+    REG_VSYNC_B, REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
 };
 
 /// Snapshot of all registers changed during a modeset, read LIVE.
@@ -305,6 +306,13 @@ pub enum ModeSetResult {
     PlaneReadbackMismatch,
     /// Failed to read back DPLL state
     DpllReadbackMismatch,
+    /// A programmed register (other than the primary DPLL/pipe/plane words
+    /// covered by the dedicated variants) read back different from the
+    /// value the transaction wrote; the transaction rolled back.
+    RegReadbackMismatch {
+        /// The register that failed its readback.
+        reg: u32,
+    },
     /// A write in the forward sequence was refused by the MMIO backend; no
     /// value was written, the transaction rolled back, and no mode was set.
     WriteRefused {
@@ -332,6 +340,18 @@ fn rollback<M: Mmio>(
     }
 }
 
+/// Classify a success-path readback mismatch by the register that failed.
+/// The primary DPLL/pipe/plane words keep their dedicated variants; every
+/// other programmed register names itself.
+fn readback_failure(reg: u32) -> ModeSetResult {
+    match reg {
+        REG_DPLL_B => ModeSetResult::DpllReadbackMismatch,
+        REG_PIPEBCONF => ModeSetResult::PipeReadbackMismatch,
+        REG_DSPBCNTR | REG_DSPBADDR => ModeSetResult::PlaneReadbackMismatch,
+        r => ModeSetResult::RegReadbackMismatch { reg: r },
+    }
+}
+
 /// Execute a transactional modeset with rollback on failure.
 ///
 /// Follows Linux v2.6.39 `intel_display.c` `intel_crtc_mode_set()` pattern:
@@ -345,7 +365,7 @@ fn rollback<M: Mmio>(
 /// 8. Write PIPECONF (progressive, then enable)
 /// 9. Write plane control (3 phases)
 /// 10. Write stride, then base (latches plane)
-/// 11. Read back and verify
+/// 11. Read back every programmed register against the exact written value
 ///
 /// On any failure after the first write, restore the snapshot in the
 /// upstream disable order and report the failure — or, when the rollback
@@ -507,7 +527,8 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_PIPEBCONF },
         );
     }
-    // Enable pipe if not already enabled (lines 1495-1522, at 5145)
+    // Enable pipe if not already enabled (lines 1495-1522, at 5145). The
+    // exact final control word is remembered for the readback table.
     let pipeconf_live = mmio.read32(REG_PIPEBCONF);
     if pipeconf_live & PIPECONF_ENABLE == 0
         && mmio
@@ -520,6 +541,11 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_PIPEBCONF },
         );
     }
+    let expected_pipeconf = if pipeconf_live & PIPECONF_ENABLE == 0 {
+        pipeconf_live | PIPECONF_ENABLE
+    } else {
+        pipeconf
+    };
 
     // 10) DSPBCNTR phases (lines 5155-5158, 2155-2187)
     //     Phase 1: fresh gamma + pipe-B select, no enable
@@ -576,30 +602,42 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
 
-    // 12) Read back and verify state (Linux v2.6.39 posting reads pattern).
-    //     Verify DPLL state.
-    let dpll_read = mmio.read32(REG_DPLL_B);
-    if dpll_read & DPLL_VCO_ENABLE == 0 {
-        // VCO enable bit not set - rollback
-        return rollback(mmio, &snapshot, ModeSetResult::DpllReadbackMismatch);
-    }
-
-    // Verify pipe enable
-    let pipeconf_read = mmio.read32(REG_PIPEBCONF);
-    if pipeconf_read & PIPECONF_ENABLE == 0 {
-        return rollback(mmio, &snapshot, ModeSetResult::PipeReadbackMismatch);
-    }
-
-    // Verify plane enable
-    let dspcntr_read = mmio.read32(REG_DSPBCNTR);
-    if dspcntr_read & DSPCNTR_ENABLE == 0 {
-        return rollback(mmio, &snapshot, ModeSetResult::PlaneReadbackMismatch);
-    }
-
-    // Verify FB base (posting read pattern per Linux v2.6.39 lines 2187-2201)
-    let fb_read = mmio.read32(REG_DSPBADDR);
-    if fb_read != fb_phys {
-        return rollback(mmio, &snapshot, ModeSetResult::PlaneReadbackMismatch);
+    // 12) Read back EVERY programmed register against the exact value the
+    //     transaction wrote (Linux v2.6.39 posting-read pattern). A dropped
+    //     or mislatched write can read back as stale-but-plausible state —
+    //     an old DPLL that already had the VCO bit set, a stale-but-enabled
+    //     control word — so spot-checking a few bits is not enough: FP0/FP1,
+    //     DPLL, LVDS, all six timing registers, DSPBSIZE/DSPBPOS/PIPESRC,
+    //     the final PIPECONF/DSPBCNTR control words, the stride and the
+    //     latched base must each read back as written. A real-hardware
+    //     register that reports extra status bits fails here — fail-closed:
+    //     the transaction rolls back rather than trust a modeset it cannot
+    //     verify. Hardware-only divergences are a real-hardware validation
+    //     concern (reemplazo#28), never something this wire logic papers
+    //     over.
+    let expectations: [(u32, u32); 17] = [
+        (REG_FP0_B, pll.fp0),
+        (REG_FP1_B, pll.fp0),
+        (REG_DPLL_B, pll.dpll),
+        (REG_LVDS, lvds_new),
+        (REG_HTOTAL_B, regs.htotal),
+        (REG_HBLANK_B, regs.hblank),
+        (REG_HSYNC_B, regs.hsync),
+        (REG_VTOTAL_B, regs.vtotal),
+        (REG_VBLANK_B, regs.vblank),
+        (REG_VSYNC_B, regs.vsync),
+        (REG_DSPBSIZE, regs.dspsize),
+        (REG_DSPBPOS, 0),
+        (REG_PIPEBSRC, regs.pipesrc),
+        (REG_PIPEBCONF, expected_pipeconf),
+        (REG_DSPBCNTR, dspcntr_base),
+        (REG_DSPBSTRIDE, regs.dspstride_bytes),
+        (REG_DSPBADDR, fb_phys),
+    ];
+    for (reg, expected) in expectations.iter().copied() {
+        if mmio.read32(reg) != expected {
+            return rollback(mmio, &snapshot, readback_failure(reg));
+        }
     }
 
     ModeSetResult::Success(regs)
@@ -872,6 +910,50 @@ mod tests {
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
         assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
         assert_eq!(mmio.inner.read32(REG_DSPBADDR), SEED.fb);
+    }
+
+    #[test]
+    fn readback_catches_wrong_timing_register() {
+        // HTOTAL reads in the transaction: 1 = the snapshot, 2 = the
+        // full-readback table. The pre-table readback never looked at the
+        // timing registers; MUTATION KILLED: dropping HTOTAL (or any timing
+        // register) from the readback table still fails this assert — the
+        // fault then hits the rollback's own readback and reports
+        // RestoreFailed(Timings) instead of the success-path mismatch that
+        // names the register.
+        let mut mmio = ReadFaultMmio::new(REG_HTOTAL_B, 2, 0x0FFF_0FFF);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert_eq!(
+            result,
+            ModeSetResult::RegReadbackMismatch { reg: REG_HTOTAL_B }
+        );
+
+        assert_eq!(mmio.inner.read32(REG_HTOTAL_B), SEED.htotal);
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
+    }
+
+    #[test]
+    fn readback_catches_stale_fp0() {
+        // FP0 reads in the transaction: 1 = the snapshot, 2 = the
+        // full-readback table. The fault value is a different, plausible
+        // divider — exactly what a dropped FP0 write would read back (a
+        // stale-but-plausible value the four legacy checks never caught,
+        // because the DPLL spot-check only looked at the VCO bit). MUTATION
+        // KILLED: dropping FP0 from the readback table still fails this
+        // assert — the fault hits the rollback's readback and reports
+        // RestoreFailed(Fp0) instead of the success-path mismatch.
+        let mut mmio = ReadFaultMmio::new(REG_FP0_B, 2, 0x0003_0808);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert_eq!(
+            result,
+            ModeSetResult::RegReadbackMismatch { reg: REG_FP0_B }
+        );
+
+        assert_eq!(mmio.inner.read32(REG_FP0_B), SEED.fp0);
+        assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
     }
 
     #[test]
