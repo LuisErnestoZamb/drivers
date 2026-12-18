@@ -36,7 +36,7 @@ pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
     SourceSize, read_live_state, validate_framebuffer,
 };
-pub use transaction::{ModeSetResult, ModeSnapshot, RestoreError, RestoreStage};
+pub use transaction::{ModeSetResult, ModeSnapshot, RestoreError};
 // The transactional entry point must be reachable by the kernel-side
 // consumer (the module's own `dead_code` allowance anticipates it): the
 // snapshot → write → readback → rollback sequence is the fail-closed
@@ -63,11 +63,29 @@ pub const fn is_gma950(vendor: u16, device: u16) -> bool {
     vendor == VENDOR_INTEL && matches!(device, DEVICE_GMA950 | DEVICE_GMA950_MOBILE)
 }
 
+/// Error from a refused MMIO operation.
+///
+/// The wire logic is fail-closed: a backend that cannot perform an access
+/// (fault handler, out-of-window address) must surface the refusal instead
+/// of silently dropping it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmioError {
+    /// The backend refused the 32-bit write to `reg`; no value was written.
+    WriteRefused { reg: u32 },
+}
+
 /// 32-bit MMIO register access (BAR0). Real impl does volatile read/write;
 /// tests supply a fake.
+///
+/// Writes are fallible BY CONTRACT: a backend that cannot perform the write
+/// must return [`MmioError`] instead of silently dropping the value. A
+/// dropped write can read back as stale-but-plausible state (e.g. an old
+/// DPLL that already had the VCO bit set), which let the transactional
+/// modeset report success over a register it never wrote — so the
+/// transaction aborts and rolls back on the first refusal.
 pub trait Mmio {
     fn read32(&mut self, reg: u32) -> u32;
-    fn write32(&mut self, reg: u32, value: u32);
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError>;
 }
 
 // --- Pipe B / plane B register offsets (Gen3, Intel PRM / i915_reg.h) ---
@@ -574,10 +592,11 @@ impl Mmio for FakeMmio {
             .map(|(_, v)| *v)
             .unwrap_or(0)
     }
-    fn write32(&mut self, reg: u32, value: u32) {
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
         // keep a readable view of the last written value
         self.reads.push((reg, value));
         self.writes.push(WriteOp { reg, value });
+        Ok(())
     }
 }
 
@@ -668,6 +687,10 @@ fn compose_lvds(live: u32, p2: u32, sync: &PanelSync) -> u32 {
 /// Panel power sequencing is issue #7; backlight/SMC is not written. The
 /// source's `udelay`/`POSTING_READ`/vblank waits are timing concerns owned by
 /// the real MMIO layer, not this wire logic.
+///
+/// A write the backend refuses aborts the sequence with `None` — a dropped
+/// write must never surface as success (this path has no snapshot, so the
+/// rollback contract lives in [`crate::transaction::modeset_transactional`]).
 pub fn modeset_pipe_b<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
@@ -681,33 +704,34 @@ pub fn modeset_pipe_b<M: Mmio>(
     let regs = encode_mode(mode, bpp).ok()?;
 
     // 1) FP0, then DPLL with the VCO disabled (lines 4932-4933).
-    mmio.write32(REG_FP0_B, pll.fp0);
-    mmio.write32(REG_DPLL_B, pll.dpll_vco_off);
+    mmio.write32(REG_FP0_B, pll.fp0).ok()?;
+    mmio.write32(REG_DPLL_B, pll.dpll_vco_off).ok()?;
 
     // 2) LVDS read-modify-write, before the DPLL is enabled (lines 4957-5022).
     let lvds_live = mmio.read32(REG_LVDS);
-    mmio.write32(REG_LVDS, compose_lvds(lvds_live, pll.p2, &mode.sync));
+    mmio.write32(REG_LVDS, compose_lvds(lvds_live, pll.p2, &mode.sync))
+        .ok()?;
 
     // 3) DPLL VCO enable (line 5045), then the Gen < 4 pixel-multiplier
     //    stability re-write of the same value (lines 5062-5068).
-    mmio.write32(REG_DPLL_B, pll.dpll);
-    mmio.write32(REG_DPLL_B, pll.dpll);
+    mmio.write32(REG_DPLL_B, pll.dpll).ok()?;
+    mmio.write32(REG_DPLL_B, pll.dpll).ok()?;
 
     // 4) FP1 = FP0 (no reduced clock; lines 5071-5082).
-    mmio.write32(REG_FP1_B, pll.fp0);
+    mmio.write32(REG_FP1_B, pll.fp0).ok()?;
 
     // 5) Pipe timings (lines 5099-5117).
-    mmio.write32(REG_HTOTAL_B, regs.htotal);
-    mmio.write32(REG_HBLANK_B, regs.hblank);
-    mmio.write32(REG_HSYNC_B, regs.hsync);
-    mmio.write32(REG_VTOTAL_B, regs.vtotal);
-    mmio.write32(REG_VBLANK_B, regs.vblank);
-    mmio.write32(REG_VSYNC_B, regs.vsync);
+    mmio.write32(REG_HTOTAL_B, regs.htotal).ok()?;
+    mmio.write32(REG_HBLANK_B, regs.hblank).ok()?;
+    mmio.write32(REG_HSYNC_B, regs.hsync).ok()?;
+    mmio.write32(REG_VTOTAL_B, regs.vtotal).ok()?;
+    mmio.write32(REG_VBLANK_B, regs.vblank).ok()?;
+    mmio.write32(REG_VSYNC_B, regs.vsync).ok()?;
 
     // 6) DSPSIZE/DSPPOS before PIPESRC on non-PCH (lines 5122-5129).
-    mmio.write32(REG_DSPBSIZE, regs.dspsize);
-    mmio.write32(REG_DSPBPOS, 0);
-    mmio.write32(REG_PIPEBSRC, regs.pipesrc);
+    mmio.write32(REG_DSPBSIZE, regs.dspsize).ok()?;
+    mmio.write32(REG_DSPBPOS, 0).ok()?;
+    mmio.write32(REG_PIPEBSRC, regs.pipesrc).ok()?;
 
     // 7) PIPECONF read-modify-write: seed from the live register (line 4887),
     //    clear the interlace field for the progressive modes this crate
@@ -720,24 +744,27 @@ pub fn modeset_pipe_b<M: Mmio>(
     //    so other interlace encodings are left as the cited revision leaves
     //    them.
     let pipeconf = mmio.read32(REG_PIPEBCONF) & !PIPECONF_INTERLACE_W_FIELD_INDICATION;
-    mmio.write32(REG_PIPEBCONF, pipeconf);
+    mmio.write32(REG_PIPEBCONF, pipeconf).ok()?;
     // intel_enable_pipe (lines 1495-1522, called at 5145): re-read and set
     // the enable bit only when it is clear.
     let pipeconf_live = mmio.read32(REG_PIPEBCONF);
     if pipeconf_live & PIPECONF_ENABLE == 0 {
-        mmio.write32(REG_PIPEBCONF, pipeconf_live | PIPECONF_ENABLE);
+        mmio.write32(REG_PIPEBCONF, pipeconf_live | PIPECONF_ENABLE)
+            .ok()?;
     }
 
     // 8) DSPBCNTR phase 1 (lines 4890-4899, write at 5155): fresh gamma +
     //    pipe-B select, deliberately without the enable bit — the source
     //    enables the plane afterwards by RMW. The pixel-format field comes
     //    later, from the base update.
-    mmio.write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B);
+    mmio.write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B)
+        .ok()?;
     // Phase 2 — intel_enable_plane (lines 1571-1585, called at 5158): RMW of
     // the enable bit, skipped when already set.
     let dspcntr_live = mmio.read32(REG_DSPBCNTR);
     if dspcntr_live & DSPCNTR_ENABLE == 0 {
-        mmio.write32(REG_DSPBCNTR, dspcntr_live | DSPCNTR_ENABLE);
+        mmio.write32(REG_DSPBCNTR, dspcntr_live | DSPCNTR_ENABLE)
+            .ok()?;
     }
     // Phase 3 — intel_pipe_set_base (lines 2155-2187): read-modify-write the
     // live value to select 32bpp-no-alpha, keeping every unrelated bit. On
@@ -747,12 +774,12 @@ pub fn modeset_pipe_b<M: Mmio>(
     // unnecessary. Trickle feed is not disabled: line 2184 sets it only for
     // `HAS_PCH_SPLIT(dev)`, and the 945GM is not PCH-split.
     let dspcntr_base = mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA;
-    mmio.write32(REG_DSPBCNTR, dspcntr_base);
+    mmio.write32(REG_DSPBCNTR, dspcntr_base).ok()?;
 
     // 9) Stride then base (lines 2194, 2200); DSPBADDR latches the plane on
     //    Gen3.
-    mmio.write32(REG_DSPBSTRIDE, regs.dspstride_bytes);
-    mmio.write32(REG_DSPBADDR, fb_phys);
+    mmio.write32(REG_DSPBSTRIDE, regs.dspstride_bytes).ok()?;
+    mmio.write32(REG_DSPBADDR, fb_phys).ok()?;
 
     Some(regs)
 }
@@ -1595,8 +1622,8 @@ mod tests {
             }
             value
         }
-        fn write32(&mut self, reg: u32, value: u32) {
-            self.inner.write32(reg, value);
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            self.inner.write32(reg, value)
         }
     }
 

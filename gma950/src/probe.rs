@@ -348,7 +348,7 @@ mod tests {
             self.reads.push(reg);
             0
         }
-        fn write32(&mut self, _reg: u32, _value: u32) {
+        fn write32(&mut self, _reg: u32, _value: u32) -> Result<(), crate::MmioError> {
             unreachable!("the probe must never write");
         }
     }

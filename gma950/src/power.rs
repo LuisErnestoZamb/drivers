@@ -178,6 +178,10 @@ pub enum PowerError {
     RestoreFailed,
     /// Invalid state transition.
     InvalidTransition,
+    /// A PP_CONTROL write was refused by the MMIO backend; no value was
+    /// written, so the panel was NOT driven to the requested state. Never
+    /// masked into a success.
+    WriteRefused,
 }
 
 /// Panel power operation request.
@@ -270,16 +274,19 @@ pub fn power_operation<M: Mmio, T: Timer>(
             // For testability, we verify the control word was written
             // with VDD_OFF (VDD_ON bit clear).
             let new_control = current_control & !PP_CONTROL_VDD_ON & !PP_CONTROL_BACKLIGHT_ON;
-            mmio.write32(REG_PP_CONTROL, new_control);
+            mmio.write32(REG_PP_CONTROL, new_control)
+                .map_err(|_| PowerError::WriteRefused)?;
             Ok(PanelPowerState::Off)
         }
         PowerRequest::On => {
             // Off-to-on requires timing metadata.
             let timing = timing.ok_or(PowerError::MissingTimingMetadata)?;
 
-            // Step 1: Set VDD_ON in PP_CONTROL (T1 from datasheet)
+            // Step 1: Set VDD_ON in PP_CONTROL (T1 from datasheet).
+            // A refused write means the panel was never driven toward On.
             let new_control = current_control | PP_CONTROL_VDD_ON;
-            mmio.write32(REG_PP_CONTROL, new_control);
+            mmio.write32(REG_PP_CONTROL, new_control)
+                .map_err(|_| PowerError::WriteRefused)?;
             timer.wait_us(timing.t1_vdd_delay);
 
             // Step 2: Wait for PP_ON status bit (T2)
@@ -314,16 +321,20 @@ pub fn power_operation<M: Mmio, T: Timer>(
         PowerRequest::Restore(target_state) => {
             // Restore to the captured state from PowerSnapshot.
             // This requires writing both PP_CONTROL and verifying PP_STATUS.
+            // A refused write means the target state was NOT reapplied —
+            // the existing RestoreFailed refusal, never a masked success.
             match target_state {
                 PanelPowerState::On => {
                     // Restore to ON state
                     let new_control = current_control | PP_CONTROL_VDD_ON;
-                    mmio.write32(REG_PP_CONTROL, new_control);
+                    mmio.write32(REG_PP_CONTROL, new_control)
+                        .map_err(|_| PowerError::RestoreFailed)?;
                 }
                 PanelPowerState::Off => {
                     // Restore to OFF state
                     let new_control = current_control & !PP_CONTROL_VDD_ON;
-                    mmio.write32(REG_PP_CONTROL, new_control);
+                    mmio.write32(REG_PP_CONTROL, new_control)
+                        .map_err(|_| PowerError::RestoreFailed)?;
                 }
             }
             // Poll for transition completion
@@ -375,7 +386,7 @@ mod tests {
             }
         }
 
-        fn write32(&mut self, reg: u32, value: u32) {
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), crate::MmioError> {
             self.writes.push((reg, value));
             match reg {
                 REG_PP_STATUS => self.pp_status = value,
@@ -393,6 +404,7 @@ mod tests {
                 }
                 _ => {}
             }
+            Ok(())
         }
     }
 
@@ -606,6 +618,34 @@ mod tests {
         // Verify the register offsets match the 945 datasheets
         assert_eq!(REG_PP_STATUS, 0x61200);
         assert_eq!(REG_PP_CONTROL, 0x61204);
+    }
+
+    #[test]
+    fn refused_pp_control_write_is_reported() {
+        // A backend that refuses the PP_CONTROL write must fail the
+        // operation: the panel was NOT driven to the requested state, and
+        // masking the refusal into Ok would be a false success.
+        struct RefusingMmio;
+
+        impl Mmio for RefusingMmio {
+            fn read32(&mut self, _reg: u32) -> u32 {
+                0
+            }
+            fn write32(&mut self, _reg: u32, _value: u32) -> Result<(), crate::MmioError> {
+                Err(crate::MmioError::WriteRefused {
+                    reg: REG_PP_CONTROL,
+                })
+            }
+        }
+
+        let mut timer = FakeTimer::default();
+        let result = power_operation(
+            &mut RefusingMmio,
+            PowerRequest::Off,
+            Some(&PanelTiming::default_1280x800()),
+            &mut timer,
+        );
+        assert_eq!(result, Err(PowerError::WriteRefused));
     }
 
     #[test]
