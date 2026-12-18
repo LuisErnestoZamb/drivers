@@ -37,6 +37,12 @@ pub use probe::{
     SourceSize, read_live_state, validate_framebuffer,
 };
 pub use transaction::{ModeSetResult, ModeSnapshot, RestoreError, RestoreStage};
+// The transactional entry point must be reachable by the kernel-side
+// consumer (the module's own `dead_code` allowance anticipates it): the
+// snapshot → write → readback → rollback sequence is the fail-closed
+// modeset contract, so re-exporting only its result types would leave the
+// consumer the bare write path instead.
+pub use transaction::modeset_transactional;
 
 use alloc::vec::Vec;
 
