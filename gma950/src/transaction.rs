@@ -1,50 +1,96 @@
-//! Transactional modeset with readback verification and rollback.
+//! Transactional modeset with quiesce, readback verification and rollback.
 //!
 //! This module implements a fail-closed modeset transaction following
-//! Linux v2.6.39 `intel_display.c` patterns (lines 5099-5160, 2187-2201).
+//! Linux v2.6.39 `intel_display.c` patterns (lines 5099-5160, 2187-2201),
+//! prefixed with the upstream DPMS-off teardown
+//! (`i9xx_crtc_dpms`/`intel_disable_plane`/`intel_disable_pipe`) that the
+//! DRM mode-set helper always ran before `intel_crtc_mode_set` and that a
+//! one-shot bring-up must run for itself.
 //!
-//! The transaction:
+//! ## Why the quiesce phase exists (2026-12-19 MacBook2,1 evidence)
+//!
+//! The firmware boots the machine with the scanout RUNNING: pipe B enabled
+//! (`PIPEBCONF = 0x80000000`), plane B enabled (`DSPBCNTR` bit 31, its bit
+//! 24 = `DISPPLANE_SEL_PIPE_B`), DPLL_B VCO on, pipe timing at the native
+//! panel mode 1280x800 and `DSPBADDR = 0x00000000` (the framebuffer lives
+//! at the aperture base). Programming over that state without stopping it
+//! silently fails on real silicon: the immediate post-write readbacks of
+//! the 2026-12-19 hardware run recorded `FP0_B` written `0x00020b09` /
+//! read `0x00041507`, `FP1_B` written `0x00020b09` / read `0x00031108`,
+//! `DPLL_B` written `0x18020000` / read `0x98026000` (VCO still on, the
+//! firmware's reference-clock bits still set), and the six pipe timing
+//! registers `0x61000..0x61014` reading the firmware's native 1280x800 —
+//! all while the plane-side registers (`DSPBSTRIDE`/`DSPBSIZE`/`PIPESRC`)
+//! accepted their writes. A write to the FP/DPLL group or the pipe-timing
+//! block of an ENABLED pipe is ignored by the 945; upstream never issues
+//! one because the mode-set helper has already driven the pipe through
+//! DPMS-off. QEMU (no GMA950, and no firmware-owned scanout) never sees
+//! this, which is why the same sequence passed there.
+//!
+//! The quiesce phase is exactly the upstream teardown, bounded and
+//! fail-closed: the plane goes off (with the `DSPBADDR` flush that latches
+//! the disable, a bounded vblank wait and a bounded enable-bit ack), the
+//! pipe goes off (the bounded `PIPEDSL` settle wait plus a bounded
+//! enable-bit ack), the LVDS port goes off (with an ack), and the DPLL VCO
+//! goes off (with a bounded ack poll — the missing acknowledgment of the
+//! 2026-12-19 run, whose VCO-off write read back VCO-on immediately). A
+//! non-converging ack is a readback divergence: the transaction rolls
+//! back instead of programming over a live pipe.
+//!
+//! ## The transaction
+//!
 //! 1. Snapshots all registers that will be changed, reading the LIVE
 //!    values — the firmware's FP0/FP1/DPLL and its pipe/plane enable bits
 //!    included — before the first write; computed modeset values are never
 //!    merged into the snapshot
-//! 2. Executes the modeset sequence, aborting into rollback on the first
-//!    refused write; each PLL-group write (FP0, DPLL VCO-off, DPLL VCO-on,
-//!    FP1) is followed by an immediate side-effect-free readback recorded
-//!    into the result — a divergence there means the write was already
-//!    ignored/clamped at write time, a match there with a later divergence
-//!    means the register changed after the write
-//! 3. Reads back EVERY programmed register against the exact value the
+//! 2. QUIESCES the scanout path first (see above), every disable followed
+//!    by a bounded readback ack; a refused write aborts into rollback
+//! 3. Programs the mode (the Linux v2.6.39 `intel_crtc_mode_set()` order,
+//!    now running on a proven-quiescent pipe):
+//!    - FP0_B, FP1_B — each followed by an immediate readback that GATES
+//!      the sequence (on a quiesced pipe a non-landing write is a hardware
+//!      fault, not a diagnostic)
+//!    - LVDS RMW (port re-enabled before the DPLL, per upstream's "The
+//!      LVDS pin pair needs to be on before the DPLLs are enabled")
+//!    - DPLL_B VCO on — bounded ack poll (Gen3 has no DPLL lock status
+//!      bit; the ack is the VCO-enable bit reading back set) plus the
+//!      Gen<4 pixel-multiplier stability re-write
+//!    - HTOTAL_B..VSYNC_B, DSPBSIZE/DSPBPOS/PIPESRC, stride and base —
+//!      each followed by an immediate readback that GATES the sequence
+//! 4. Reads back EVERY programmed register against the exact value the
 //!    transaction wrote, COLLECTING every divergence (not stopping at the
 //!    first) so the failure report names the full set
-//! 4. On any failure, restores the snapshot in the upstream disable order
+//! 5. On any failure, restores the snapshot in the upstream disable order
 //!    (plane off → flush → bounded vblank wait → pipe off → bounded
 //!    pipe-off wait → scanned-out values → control words last), every
 //!    write verified by readback and every wait bounded — a wait timeout
 //!    fails the restore instead of continuing
 //!
-//! Register sequence follows Linux v2.6.39 intel_crtc_mode_set():
-//! - FP0_B, DPLL_B (VCO off)
+//! Register sequence (Linux v2.6.39 `i9xx_crtc_dpms` DPMS_OFF, then
+//! `intel_crtc_mode_set()`):
+//! - quiesce: DSPBCNTR disable (+ flush + vblank wait + ack), PIPEBCONF
+//!   disable (+ PIPEDSL settle + ack), LVDS port disable (+ ack), DPLL_B
+//!   VCO disable (+ ack)
+//! - FP0_B, FP1_B (gated immediate readbacks)
 //! - LVDS RMW
-//! - DPLL_B (VCO on) - Gen<4 re-write
-//! - FP1_B
-//! - HTOTAL_B..VSYNC_B
-//! - DSPBSIZE, DSPBPOS, PIPESRC
+//! - DPLL_B (VCO on, ack poll) - Gen<4 re-write
+//! - HTOTAL_B..VSYNC_B (gated immediate readbacks)
+//! - DSPBSIZE, DSPBPOS, PIPESRC (gated immediate readbacks)
 //! - PIPEBCONF (progressive clear, then enable)
 //! - DSPBCNTR (fresh, enable, pixel format)
-//! - DSPBSTRIDE, DSPBADDR (stride, then base latches plane)
+//! - DSPBSTRIDE, DSPBADDR (stride, then base latches plane; both gated)
 
 #![warn(missing_docs)]
 // Function is used by kernel-side consumer, not by host tests
 #![allow(dead_code)]
 
 use super::{
-    DISPPLANE_SEL_PIPE_B, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio,
-    Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting,
-    QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE,
-    REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS,
-    REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B, REG_VTOTAL_B, compose_lvds,
-    encode_mode, solve_pll,
+    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA,
+    DSPCNTR_ENABLE, LVDS_PORT_EN, Mmio, Mode, ModeRegs, PIPECONF_ENABLE,
+    PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR,
+    REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B,
+    REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B,
+    REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
 };
 
 /// Snapshot of all registers changed during a modeset, read LIVE.
@@ -485,23 +531,110 @@ fn readback_failure(report: ReadbackReport) -> ModeSetResult {
     }
 }
 
+/// Readback poll cap for the quiesce acknowledgments and the post-quiesce
+/// write gates, in reads.
+///
+/// A landing MMIO write converges on the FIRST read: a read to the same
+/// address forces the posted write to complete before it is serviced (the
+/// `POSTING_READ` pattern), so the cap only bounds a register that never
+/// takes the value. 100 reads are orders of magnitude more than any latch
+/// latency and still microseconds of boot time — the same bounded-retry
+/// shape the [`Mmio`] quiescence waits use, expressed in reads instead of
+/// time (the wire logic owns no sleep primitive).
+const ACK_POLL_CAP: u32 = 100;
+
+/// Bounded readback poll until `(value & mask) == 0`; `Ok(last_read)` when
+/// the bit cleared within [`ACK_POLL_CAP`] reads, `Err(last_read)` — the
+/// last value seen — otherwise. The caller folds `Err` into the
+/// readback-divergence report (reg, expected = the value written,
+/// actual = the last read) and rolls back: fail-closed, no unbounded spin,
+/// no "continue anyway".
+fn poll_bit_clear<M: Mmio>(mmio: &mut M, reg: u32, mask: u32) -> Result<u32, u32> {
+    let mut last = 0;
+    for _ in 0..ACK_POLL_CAP {
+        last = mmio.read32(reg);
+        if last & mask == 0 {
+            return Ok(last);
+        }
+    }
+    Err(last)
+}
+
+/// Bounded readback poll until `(value & mask) != 0` — the DPLL VCO-enable
+/// acknowledgment. Same contract as [`poll_bit_clear`].
+fn poll_bit_set<M: Mmio>(mmio: &mut M, reg: u32, mask: u32) -> Result<u32, u32> {
+    let mut last = 0;
+    for _ in 0..ACK_POLL_CAP {
+        last = mmio.read32(reg);
+        if last & mask != 0 {
+            return Ok(last);
+        }
+    }
+    Err(last)
+}
+
+/// Bounded readback poll until `reg` reads back exactly `expected` — the
+/// post-quiesce write gate. Same contract as [`poll_bit_clear`].
+fn poll_equal<M: Mmio>(mmio: &mut M, reg: u32, expected: u32) -> Result<u32, u32> {
+    let mut last = 0;
+    for _ in 0..ACK_POLL_CAP {
+        last = mmio.read32(reg);
+        if last == expected {
+            return Ok(last);
+        }
+    }
+    Err(last)
+}
+
+/// Build the one-divergence failure report for a quiesce ack or a
+/// post-quiesce write gate that did not converge, and classify it by the
+/// register exactly as the final-table path does — the consumer prints the
+/// same `expected=`/`actual=` FATAL either way.
+fn gate_failure(
+    reg: u32,
+    expected: u32,
+    actual: u32,
+    pll_immediate: &[Option<PllImmediate>; PLL_IMMEDIATE_LEN],
+) -> ModeSetResult {
+    let mut entries = [ReadbackDivergence {
+        reg: 0,
+        expected: 0,
+        actual: 0,
+    }; READBACK_TABLE_LEN];
+    entries[0] = ReadbackDivergence {
+        reg,
+        expected,
+        actual,
+    };
+    readback_failure(ReadbackReport {
+        entries,
+        count: 1,
+        pll_immediate: *pll_immediate,
+    })
+}
+
 /// Execute a transactional modeset with rollback on failure.
 ///
-/// Follows Linux v2.6.39 `intel_display.c` `intel_crtc_mode_set()` pattern:
+/// Follows Linux v2.6.39 `intel_display.c`: the DPMS-off teardown
+/// (`i9xx_crtc_dpms`, `intel_disable_plane`, `intel_disable_pipe`) that the
+/// DRM helper ran before `intel_crtc_mode_set`, then the mode-set itself:
 /// 1. Snapshot live state
-/// 2. Write PLL (FP0, DPLL off)
-/// 3. Write LVDS (RMW)
-/// 4. Enable DPLL (write twice for Gen<4 stability)
-/// 5. Write FP1
-/// 6. Write pipe timings
-/// 7. Write size/source registers
-/// 8. Write PIPECONF (progressive, then enable)
-/// 9. Write plane control (3 phases)
-/// 10. Write stride, then base (latches plane)
-/// 11. Read back every programmed register against the exact written value,
-///     collecting EVERY divergence into the failure report (never stopping
-///     at the first), alongside the PLL-group immediate readbacks that
-///     separate "write ignored/clamped at write time" from "changed later"
+/// 2. QUIESCE the firmware-owned scanout (the 2026-12-19 MacBook finding:
+///    an enabled pipe makes the hardware ignore FP/DPLL and pipe-timing
+///    writes): plane off (+ flush + bounded vblank wait + enable-bit ack),
+///    pipe off (+ bounded PIPEDSL settle + enable-bit ack), LVDS port off
+///    (+ ack), DPLL VCO off (+ bounded ack poll). Every ack is bounded and
+///    fail-closed — a non-converging ack is a readback divergence.
+/// 3. Write FP0, FP1 (each immediate readback now GATES), LVDS (RMW),
+///    DPLL VCO on (bounded ack poll; Gen3 has no lock bit — the ack is the
+///    VCO-enable bit reading back set), the Gen<4 stability re-write,
+///    pipe timings, size/source registers, PIPECONF, plane control words,
+///    stride, base (the timing/size/stride/base writes each carry a gated
+///    immediate readback too)
+/// 4. Read back every programmed register against the exact written value,
+///    collecting EVERY divergence into the failure report (never stopping
+///    at the first), alongside the PLL-group immediate readbacks that
+///    separate "write ignored/clamped at write time" from "changed later"
 ///
 /// On any failure after the first write, restore the snapshot in the
 /// upstream disable order (bounded quiescence waits included — a wait
@@ -534,18 +667,181 @@ pub fn modeset_transactional<M: Mmio>(
     //    program.
     let snapshot = ModeSnapshot::read(mmio);
 
-    // 3) FP0, then DPLL with VCO disabled (Linux v2.6.39 lines 4932-4933).
-    //    A refused write aborts into rollback, naming the refused register.
-    //    Each write is followed by an IMMEDIATE readback of the register
-    //    just written (see [`PllImmediate`]): a divergence here means the
-    //    write was already ignored or clamped AT WRITE TIME, while a
-    //    match here with a final-table divergence means the register
-    //    changed later. FP0 is written FIRST, while the firmware's DPLL
-    //    may still have the VCO enabled and the pipe live — exactly the
-    //    state the 2026-12-18 MacBook failure happened in. The immediate
-    //    readbacks are diagnostics only: they never gate the sequence,
-    //    and these reads are side-effect-free.
     let mut pll_immediate = [None; PLL_IMMEDIATE_LEN];
+
+    // ---- Quiesce (upstream DPMS_OFF teardown, bounded + fail-closed) ----
+    // The 2026-12-19 MacBook evidence: with the firmware's pipe B still
+    // enabled (PIPEBCONF=0x80000000, DPLL_B VCO on, native 1280x800
+    // timing), every write to FP0_B/FP1_B/DPLL_B/0x61000..0x61014 was
+    // ignored (the immediate readbacks recorded the firmware's values) —
+    // the write order alone cannot fix that, the scanout must STOP first.
+    // The enable/VCO decisions use the snapshot: no write happened between
+    // `ModeSnapshot::read` and here, so the snapshot IS the live state.
+    //
+    // Every disable is followed by a bounded readback ack
+    // ([`poll_bit_clear`]/[`poll_bit_set`], [`ACK_POLL_CAP`] reads): a
+    // landing write converges on the first read (the read forces the
+    // posted write to complete), the cap only bounds a register that never
+    // takes the value. A non-converging ack is folded into the same
+    // readback-divergence report the final table produces — fail-closed,
+    // never a warning.
+
+    // Q1) Plane off (intel_disable_plane, v2.6.39 lines 1608-1621) — only
+    //     when enabled; upstream returns early otherwise.
+    if snapshot.dspcntr & DSPCNTR_ENABLE != 0 {
+        let dspcntr_off = snapshot.dspcntr & !DSPCNTR_ENABLE;
+        if mmio.write32(REG_DSPBCNTR, dspcntr_off).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused { reg: REG_DSPBCNTR },
+            );
+        }
+        if let Err(actual) = poll_bit_clear(mmio, REG_DSPBCNTR, DSPCNTR_ENABLE) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_DSPBCNTR, dspcntr_off, actual, &pll_immediate),
+            );
+        }
+        // Flush the disable through DSPBADDR (intel_flush_display_plane,
+        // lines 1597-1601, called at line 1618): re-write the live base to
+        // latch the double-buffered disable. Verified, like every write.
+        let base_live = mmio.read32(REG_DSPBADDR);
+        if mmio.write32(REG_DSPBADDR, base_live).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused { reg: REG_DSPBADDR },
+            );
+        }
+        if let Err(actual) = poll_equal(mmio, REG_DSPBADDR, base_live) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_DSPBADDR, base_live, actual, &pll_immediate),
+            );
+        }
+        // Bounded vblank wait (intel_wait_for_vblank, called at line 1619)
+        // proves the disable latched before the pipe is touched. A timeout
+        // rolls back — the restore hits the same dead vblank and reports
+        // RestoreFailed(Quiesce) if the machine cannot be put back.
+        if mmio.wait_vblank().is_err() {
+            return rollback(mmio, &snapshot, ModeSetResult::Timeout);
+        }
+    }
+
+    // Q2) Pipe off (intel_disable_pipe, v2.6.39 lines 1536-1560) — only
+    //     when enabled. On this pre-Gen4 part upstream does not spin on
+    //     the vblank bit (a disabled pipe produces no more vblanks); it
+    //     polls PIPEDSL until the scanline settles — the bounded
+    //     [`Mmio::wait_pipe_off`] — and this sequence additionally acks
+    //     the enable bit itself.
+    if snapshot.pipeconf & PIPECONF_ENABLE != 0 {
+        let pipeconf_off = snapshot.pipeconf & !PIPECONF_ENABLE;
+        if mmio.write32(REG_PIPEBCONF, pipeconf_off).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused { reg: REG_PIPEBCONF },
+            );
+        }
+        if mmio.wait_pipe_off().is_err() {
+            return rollback(mmio, &snapshot, ModeSetResult::Timeout);
+        }
+        if let Err(actual) = poll_bit_clear(mmio, REG_PIPEBCONF, PIPECONF_ENABLE) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_PIPEBCONF, pipeconf_off, actual, &pll_immediate),
+            );
+        }
+    }
+
+    // Q3) LVDS port off. The 2026-12-19 log proves LVDS writes are
+    //     accepted while the pipe runs (the final table's LVDS entry
+    //     matched), but the port must not carry pixels while its clock
+    //     source is torn down; upstream's encoder DPMS-off clears
+    //     LVDS_PORT_EN with a posting read. The pair-power bits are left
+    //     exactly as the firmware set them — [`compose_lvds`] re-derives
+    //     the A0-A2/CLKA and (p2-dependent) B0-B3/CLKB pairs at re-enable.
+    if snapshot.lvds & LVDS_PORT_EN != 0 {
+        let lvds_off = snapshot.lvds & !LVDS_PORT_EN;
+        if mmio.write32(REG_LVDS, lvds_off).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused { reg: REG_LVDS },
+            );
+        }
+        if let Err(actual) = poll_bit_clear(mmio, REG_LVDS, LVDS_PORT_EN) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_LVDS, lvds_off, actual, &pll_immediate),
+            );
+        }
+    }
+
+    // Q4) DPLL VCO off (upstream's guarded DPMS-off DPLL disable) — the
+    //     acknowledgment the 2026-12-19 run was missing: its VCO-off
+    //     write read back VCO-ON immediately and the sequence charged on
+    //     anyway. Here the poll gates: written = the snapshot DPLL with
+    //     the VCO bit cleared, expected-on-read = the same value with the
+    //     bit confirmed clear. Gen3 has no DPLL lock status bit (those
+    //     arrive with G4x/PCH); the VCO-enable bit is the hardware's own
+    //     acknowledgment, and the udelay(150) stabilization stays a
+    //     backend timing concern (the same udelay/POSTING_READ ownership
+    //     the [`Mmio`] trait docs state). The write is skipped when the
+    //     VCO is already off — pll_immediate[1] is `None` in that case.
+    if snapshot.dpll & DPLL_VCO_ENABLE != 0 {
+        let dpll_vco_off = snapshot.dpll & !DPLL_VCO_ENABLE;
+        if mmio.write32(REG_DPLL_B, dpll_vco_off).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused { reg: REG_DPLL_B },
+            );
+        }
+        match poll_bit_clear(mmio, REG_DPLL_B, DPLL_VCO_ENABLE) {
+            Ok(read_back) => {
+                pll_immediate[1] = Some(PllImmediate {
+                    reg: REG_DPLL_B,
+                    written: dpll_vco_off,
+                    read_back,
+                });
+            }
+            Err(actual) => {
+                pll_immediate[1] = Some(PllImmediate {
+                    reg: REG_DPLL_B,
+                    written: dpll_vco_off,
+                    read_back: actual,
+                });
+                return rollback(
+                    mmio,
+                    &snapshot,
+                    gate_failure(REG_DPLL_B, dpll_vco_off, actual, &pll_immediate),
+                );
+            }
+        }
+    }
+
+    // ---- Mode program (Linux v2.6.39 intel_crtc_mode_set() order, on a
+    //      proven-quiescent pipe) ----
+    //
+    // With the scanout stopped, an immediate readback that does not
+    // converge is a hardware fault, so every PLL-group and
+    // timing/plane-write readback now GATES the sequence (fail-closed into
+    // rollback) — upstream only had the final posting-read table because
+    // its helper never programmed a live pipe. The diagnostic shape is
+    // unchanged: pll_immediate still separates "ignored at write time"
+    // (divergence at the immediate) from "changed later" (immediate match,
+    // final-table divergence). The array keeps its report layout
+    // ([0]=FP0, [1]=DPLL VCO-off, [2]=DPLL VCO-on, [3]=FP1) so a hardware
+    // log diffs line-for-line against the 2026-12-19 run; the actual write
+    // order is DPLL-off (quiesce) -> FP0 -> FP1 -> DPLL-on.
+
+    // 1) FP0 (lines 4932-4933): the first mode write, now on a dead pipe.
     if mmio.write32(REG_FP0_B, pll.fp0).is_err() {
         return rollback(
             mmio,
@@ -553,27 +849,65 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_FP0_B },
         );
     }
-    pll_immediate[0] = Some(PllImmediate {
-        reg: REG_FP0_B,
-        written: pll.fp0,
-        read_back: mmio.read32(REG_FP0_B),
-    });
-    if mmio.write32(REG_DPLL_B, pll.dpll_vco_off).is_err() {
+    match poll_equal(mmio, REG_FP0_B, pll.fp0) {
+        Ok(read_back) => {
+            pll_immediate[0] = Some(PllImmediate {
+                reg: REG_FP0_B,
+                written: pll.fp0,
+                read_back,
+            });
+        }
+        Err(actual) => {
+            pll_immediate[0] = Some(PllImmediate {
+                reg: REG_FP0_B,
+                written: pll.fp0,
+                read_back: actual,
+            });
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_FP0_B, pll.fp0, actual, &pll_immediate),
+            );
+        }
+    }
+
+    // 2) FP1 = FP0 (no reduced clock; the source's else branch at lines
+    //    5071-5082 writes the full fp to FP1).
+    if mmio.write32(REG_FP1_B, pll.fp0).is_err() {
         return rollback(
             mmio,
             &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_DPLL_B },
+            ModeSetResult::WriteRefused { reg: REG_FP1_B },
         );
     }
-    pll_immediate[1] = Some(PllImmediate {
-        reg: REG_DPLL_B,
-        written: pll.dpll_vco_off,
-        read_back: mmio.read32(REG_DPLL_B),
-    });
+    match poll_equal(mmio, REG_FP1_B, pll.fp0) {
+        Ok(read_back) => {
+            pll_immediate[3] = Some(PllImmediate {
+                reg: REG_FP1_B,
+                written: pll.fp0,
+                read_back,
+            });
+        }
+        Err(actual) => {
+            pll_immediate[3] = Some(PllImmediate {
+                reg: REG_FP1_B,
+                written: pll.fp0,
+                read_back: actual,
+            });
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_FP1_B, pll.fp0, actual, &pll_immediate),
+            );
+        }
+    }
 
-    // 4) LVDS read-modify-write (lines 4957-5022); the sync polarity is
-    //    derived from the adjusted mode (lines 4543 + 5005-5020), not kept
-    //    from the live value.
+    // 3) LVDS read-modify-write (lines 4957-5022) — the live value is read
+    //    AFTER the quiesce, so the port-enable bit re-composed here is the
+    //    only change the quiesce made (compose_lvds ORs LVDS_PORT_EN back
+    //    on: "The LVDS pin pair needs to be on before the DPLLs are
+    //    enabled"). The sync polarity is derived from the adjusted mode
+    //    (lines 4543 + 5005-5020), not kept from the live value.
     let lvds_live = mmio.read32(REG_LVDS);
     let lvds_new = compose_lvds(lvds_live, pll.p2, &mode.sync);
     if mmio.write32(REG_LVDS, lvds_new).is_err() {
@@ -584,7 +918,8 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
 
-    // 5) DPLL VCO enable (line 5045), then Gen<4 re-write (lines 5062-5068)
+    // 4) DPLL VCO enable (line 5045) with a bounded ack poll, then the
+    //    Gen<4 pixel-multiplier stability re-write (lines 5062-5068).
     if mmio.write32(REG_DPLL_B, pll.dpll).is_err() {
         return rollback(
             mmio,
@@ -592,11 +927,27 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_DPLL_B },
         );
     }
-    pll_immediate[2] = Some(PllImmediate {
-        reg: REG_DPLL_B,
-        written: pll.dpll,
-        read_back: mmio.read32(REG_DPLL_B),
-    });
+    match poll_bit_set(mmio, REG_DPLL_B, DPLL_VCO_ENABLE) {
+        Ok(read_back) => {
+            pll_immediate[2] = Some(PllImmediate {
+                reg: REG_DPLL_B,
+                written: pll.dpll,
+                read_back,
+            });
+        }
+        Err(actual) => {
+            pll_immediate[2] = Some(PllImmediate {
+                reg: REG_DPLL_B,
+                written: pll.dpll,
+                read_back: actual,
+            });
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_DPLL_B, pll.dpll, actual, &pll_immediate),
+            );
+        }
+    }
     if mmio.write32(REG_DPLL_B, pll.dpll).is_err() {
         return rollback(
             mmio,
@@ -605,89 +956,59 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
 
-    // 6) FP1 = FP0 (lines 5071-5082)
-    if mmio.write32(REG_FP1_B, pll.fp0).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_FP1_B },
-        );
-    }
-    pll_immediate[3] = Some(PllImmediate {
-        reg: REG_FP1_B,
-        written: pll.fp0,
-        read_back: mmio.read32(REG_FP1_B),
-    });
-
-    // 7) Pipe timings (lines 5099-5117)
-    if mmio.write32(REG_HTOTAL_B, regs.htotal).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_HTOTAL_B },
-        );
-    }
-    if mmio.write32(REG_HBLANK_B, regs.hblank).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_HBLANK_B },
-        );
-    }
-    if mmio.write32(REG_HSYNC_B, regs.hsync).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_HSYNC_B },
-        );
-    }
-    if mmio.write32(REG_VTOTAL_B, regs.vtotal).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_VTOTAL_B },
-        );
-    }
-    if mmio.write32(REG_VBLANK_B, regs.vblank).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_VBLANK_B },
-        );
-    }
-    if mmio.write32(REG_VSYNC_B, regs.vsync).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_VSYNC_B },
-        );
+    // 5) Pipe timings (lines 5099-5117), each write gated by its immediate
+    //    readback. These are the registers whose writes the 2026-12-19 run
+    //    lost to the still-running pipe (0x61000..0x61014 read the
+    //    firmware's native 1280x800); the block is PIPE B's own
+    //    (HTOTAL_B..VSYNC_B per i915_reg.h v2.6.39 `_PIPEB(HTOTAL)` =
+    //    0x61000 .. `_PIPEB(VSYNC)` = 0x61014) — the same pipe this
+    //    transaction programs and the one the hardware log proves owned
+    //    the panel (PIPEBCONF enabled, DSPBCNTR bit 24 =
+    //    DISPPLANE_SEL_PIPE_B), so the expectation table needs no
+    //    pipe-A correction.
+    for (reg, value) in [
+        (REG_HTOTAL_B, regs.htotal),
+        (REG_HBLANK_B, regs.hblank),
+        (REG_HSYNC_B, regs.hsync),
+        (REG_VTOTAL_B, regs.vtotal),
+        (REG_VBLANK_B, regs.vblank),
+        (REG_VSYNC_B, regs.vsync),
+    ] {
+        if mmio.write32(reg, value).is_err() {
+            return rollback(mmio, &snapshot, ModeSetResult::WriteRefused { reg });
+        }
+        if let Err(actual) = poll_equal(mmio, reg, value) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(reg, value, actual, &pll_immediate),
+            );
+        }
     }
 
-    // 8) DSPBSIZE/DSPBPOS before PIPESRC (lines 5122-5129)
-    if mmio.write32(REG_DSPBSIZE, regs.dspsize).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_DSPBSIZE },
-        );
-    }
-    if mmio.write32(REG_DSPBPOS, 0).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_DSPBPOS },
-        );
-    }
-    if mmio.write32(REG_PIPEBSRC, regs.pipesrc).is_err() {
-        return rollback(
-            mmio,
-            &snapshot,
-            ModeSetResult::WriteRefused { reg: REG_PIPEBSRC },
-        );
+    // 6) DSPBSIZE/DSPBPOS before PIPESRC (lines 5122-5129), gated as
+    //    above.
+    for (reg, value) in [
+        (REG_DSPBSIZE, regs.dspsize),
+        (REG_DSPBPOS, 0),
+        (REG_PIPEBSRC, regs.pipesrc),
+    ] {
+        if mmio.write32(reg, value).is_err() {
+            return rollback(mmio, &snapshot, ModeSetResult::WriteRefused { reg });
+        }
+        if let Err(actual) = poll_equal(mmio, reg, value) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(reg, value, actual, &pll_immediate),
+            );
+        }
     }
 
-    // 9) PIPECONF read-modify-write - clear interlace for progressive
-    //    Linux v2.6.39 lines 5098-5106
+    // 7) PIPECONF read-modify-write - clear interlace for progressive
+    //    modes (Linux v2.6.39 lines 5098-5106), then enable (lines
+    //    1495-1522, at 5145). The pipe is quiesced, so the enable lands —
+    //    the final readback table verifies the exact control word.
     let pipeconf = mmio.read32(REG_PIPEBCONF) & !PIPECONF_INTERLACE_W_FIELD_INDICATION;
     if mmio.write32(REG_PIPEBCONF, pipeconf).is_err() {
         return rollback(
@@ -696,8 +1017,6 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_PIPEBCONF },
         );
     }
-    // Enable pipe if not already enabled (lines 1495-1522, at 5145). The
-    // exact final control word is remembered for the readback table.
     let pipeconf_live = mmio.read32(REG_PIPEBCONF);
     if pipeconf_live & PIPECONF_ENABLE == 0
         && mmio
@@ -716,7 +1035,7 @@ pub fn modeset_transactional<M: Mmio>(
         pipeconf
     };
 
-    // 10) DSPBCNTR phases (lines 5155-5158, 2155-2187)
+    // 8) DSPBCNTR phases (lines 5155-5158, 2155-2187)
     //     Phase 1: fresh gamma + pipe-B select, no enable
     if mmio
         .write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B)
@@ -742,8 +1061,7 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
     // Phase 3: pixel format (2155-2187). Trickle feed is PCH-split only
-    // (line 2184), so a non-PCH Gen3 part leaves it alone — same as
-    // `modeset_pipe_b`.
+    // (line 2184), so a non-PCH Gen3 part leaves it alone.
     let dspcntr_base = mmio.read32(REG_DSPBCNTR) | DSPCNTR_32BPP_NO_ALPHA;
     if mmio.write32(REG_DSPBCNTR, dspcntr_base).is_err() {
         return rollback(
@@ -753,7 +1071,14 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
 
-    // 11) Stride then base (lines 2194, 2200) - DSPBADDR latches plane on Gen3
+    // 9) Stride then base (lines 2194, 2200) — DSPBADDR latches the plane
+    //    on Gen3 — each gated by its immediate readback. The base write is
+    //    where the 2026-12-19 run lost the framebuffer address: the caller
+    //    passed the CPU aperture address (0xc0000000), the hardware kept
+    //    the firmware's graphics-space base 0x00000000 (DSPBADDR takes the
+    //    surface address in graphics/GTT space, and 0xc0000000 lies beyond
+    //    the GTT's 256 MiB graphics-address window). This gate is what
+    //    turns that refusal into a named, fail-closed divergence.
     if mmio.write32(REG_DSPBSTRIDE, regs.dspstride_bytes).is_err() {
         return rollback(
             mmio,
@@ -763,6 +1088,13 @@ pub fn modeset_transactional<M: Mmio>(
             },
         );
     }
+    if let Err(actual) = poll_equal(mmio, REG_DSPBSTRIDE, regs.dspstride_bytes) {
+        return rollback(
+            mmio,
+            &snapshot,
+            gate_failure(REG_DSPBSTRIDE, regs.dspstride_bytes, actual, &pll_immediate),
+        );
+    }
     if mmio.write32(REG_DSPBADDR, fb_phys).is_err() {
         return rollback(
             mmio,
@@ -770,8 +1102,15 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_DSPBADDR },
         );
     }
+    if let Err(actual) = poll_equal(mmio, REG_DSPBADDR, fb_phys) {
+        return rollback(
+            mmio,
+            &snapshot,
+            gate_failure(REG_DSPBADDR, fb_phys, actual, &pll_immediate),
+        );
+    }
 
-    // 12) Read back EVERY programmed register against the exact value the
+    // 10) Read back EVERY programmed register against the exact value the
     //     transaction wrote (Linux v2.6.39 posting-read pattern). A dropped
     //     or mislatched write can read back as stale-but-plausible state —
     //     an old DPLL that already had the VCO bit set, a stale-but-enabled
@@ -1094,6 +1433,18 @@ mod tests {
         WaitPipeOff,
     }
 
+    impl Event {
+        /// The written register, or `None` for a wait event — lets a test
+        /// assert "the Nth program-order event writes register R" without
+        /// pinning its value.
+        fn write_reg(&self) -> Option<u32> {
+            match *self {
+                Event::Write { reg, .. } => Some(reg),
+                _ => None,
+            }
+        }
+    }
+
     /// A FakeMmio that records writes and quiescence waits into one
     /// program-order event log, so a test can assert the restore's exact
     /// sequence (waits included), not just counts.
@@ -1315,13 +1666,14 @@ mod tests {
 
     #[test]
     fn transaction_rollback_on_dpll_readback_mismatch() {
-        // DPLL reads in the transaction: 1 = the snapshot, 2 = the
-        // immediate readback after the VCO-off write, 3 = the immediate
-        // readback after the VCO-on write, 4 = the final verification
-        // readback. Faulting read 4 with a VCO-clear value must roll the
-        // transaction back AND restore the firmware state (the once-only
-        // fault leaves the rollback's own readbacks honest).
-        let mut mmio = ReadFaultMmio::new(REG_DPLL_B, 4, 0);
+        // DPLL reads in the transaction (SEED has the VCO OFF, so the
+        // quiesce's guarded VCO-off write is skipped): 1 = the snapshot,
+        // 2 = the bounded ack poll after the VCO-on write, 3 = the final
+        // verification readback. Faulting read 3 with a VCO-clear value
+        // must roll the transaction back AND restore the firmware state
+        // (the once-only fault leaves the rollback's own readbacks
+        // honest).
+        let mut mmio = ReadFaultMmio::new(REG_DPLL_B, 3, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         let ModeSetResult::DpllReadbackMismatch(report) = result else {
@@ -1334,9 +1686,17 @@ mod tests {
         assert_eq!(report.first().expected, pll.dpll);
         assert_eq!(report.first().actual, 0);
         assert_eq!(report.count, 1, "only the DPLL diverged");
-        // The PLL-group immediates were collected on the forward path and
-        // all matched (the fake serves written values).
-        assert!(report.pll_immediate.iter().all(Option::is_some));
+        // The immediates: FP0 and the VCO-on ack converged (recorded);
+        // the VCO-off slot is None because the seed's VCO was already off
+        // (the guarded quiesce write never ran); FP1 was recorded before
+        // the final table.
+        assert!(report.pll_immediate[0].is_some(), "FP0 immediate recorded");
+        assert!(
+            report.pll_immediate[1].is_none(),
+            "the guarded VCO-off write never ran for a VCO-off seed"
+        );
+        assert!(report.pll_immediate[2].is_some(), "VCO-on ack recorded");
+        assert!(report.pll_immediate[3].is_some(), "FP1 immediate recorded");
 
         assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
@@ -1347,13 +1707,14 @@ mod tests {
     #[test]
     fn readback_catches_wrong_timing_register() {
         // HTOTAL reads in the transaction: 1 = the snapshot, 2 = the
-        // full-readback table. The pre-table readback never looked at the
-        // timing registers; MUTATION KILLED: dropping HTOTAL (or any timing
-        // register) from the readback table still fails this assert — the
-        // fault then hits the rollback's own readback and reports
-        // RestoreFailed(Timings) instead of the success-path mismatch that
+        // gated immediate poll (converges — the fake records the write),
+        // 3 = the full-readback table. Faulting read 3 must fail the
+        // transaction naming HTOTAL; MUTATION KILLED: dropping HTOTAL (or
+        // any timing register) from the readback table still fails this
+        // assert — the fault then hits the rollback's own readback and
+        // reports RestoreFailed(Timings) instead of the mismatch that
         // names the register.
-        let mut mmio = ReadFaultMmio::new(REG_HTOTAL_B, 2, 0x0FFF_0FFF);
+        let mut mmio = ReadFaultMmio::new(REG_HTOTAL_B, 3, 0x0FFF_0FFF);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         let ModeSetResult::RegReadbackMismatch(report) = result else {
@@ -1411,15 +1772,17 @@ mod tests {
     }
 
     #[test]
-    fn pll_immediate_readback_records_a_write_ignored_at_write_time() {
-        // The 2026-12-18 MacBook shape (hypothesis A): FP0's write is
-        // ACCEPTED by the backend but IGNORED by the hardware — the
-        // register keeps its firmware value. The report must record that
-        // the divergence existed AT WRITE TIME: pll_immediate[0] carries
-        // written = the solved divider, read_back = the firmware's value,
-        // while the final-table divergence carries the same stale actual
-        // value. MUTATION KILLED: a report that only carries the final
-        // divergence cannot distinguish this from "changed later".
+    fn immediate_readback_gate_fires_when_a_write_does_not_land() {
+        // The brief's gate (post-quiesce): FP0's write is ACCEPTED by the
+        // backend but IGNORED by the hardware — the register keeps its
+        // (snapshot) value forever, so the bounded poll never converges
+        // and the IMMEDIATE readback gate fails the transaction. The
+        // report records the divergence AT WRITE TIME: pll_immediate[0]
+        // carries written = the solved divider, read_back = the value the
+        // hardware kept, and the rollback still restores the snapshot
+        // (whose FP0 IS the stuck value, so the restore's own readback
+        // succeeds). MUTATION KILLED: a sequence that charges on past a
+        // non-landing write reports Success here.
         let ignored_fp0_seed = 0x0001_0505; // deliberately != the solved FP0
         let mut mmio = IgnoringWriteMmio {
             inner: seeded_mmio(),
@@ -1433,56 +1796,53 @@ mod tests {
         };
 
         let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
-        // Final-table divergence: expected = the written divider, actual =
-        // the firmware value the hardware kept.
+        // The gate's divergence: expected = the written divider, actual =
+        // the value the hardware kept.
         assert_eq!(report.first().reg, REG_FP0_B);
         assert_eq!(report.first().expected, pll.fp0);
         assert_eq!(report.first().actual, ignored_fp0_seed);
-        // Immediate readback: the same divergence, present RIGHT AFTER the
-        // write — proving the write was ignored at write time, not changed
-        // later.
+        // The immediate: the same divergence, present RIGHT AFTER the
+        // write — proving the write was ignored at write time.
         let fp0_immediate = report.pll_immediate[0].expect("FP0 immediate recorded");
         assert_eq!(fp0_immediate.written, pll.fp0);
         assert_eq!(fp0_immediate.read_back, ignored_fp0_seed);
-        // The DPLL writes were honored (the fake only ignores FP0), so the
-        // DPLL immediates show match=true — the log can separate the two
-        // shapes at a glance.
-        let dpll_off_immediate = report.pll_immediate[1].expect("DPLL immediate recorded");
-        assert_eq!(dpll_off_immediate.written, dpll_off_immediate.read_back);
-        let dpll_on_immediate = report.pll_immediate[2].expect("DPLL immediate recorded");
-        assert_eq!(dpll_on_immediate.written, dpll_on_immediate.read_back);
+        // The later slots never ran: the VCO-off write was skipped (seed
+        // VCO off) and the gate stopped the sequence at FP0.
+        assert!(report.pll_immediate[1].is_none());
+        assert!(report.pll_immediate[2].is_none());
+        assert!(report.pll_immediate[3].is_none());
     }
 
     #[test]
-    fn pll_immediate_readback_is_diagnostic_only() {
-        // Faulting the IMMEDIATE post-write readback of FP0 (read 2) must
-        // NOT fail the transaction: the immediate readbacks record data for
-        // the failure report and never gate the sequence — only the final
-        // readback table decides. MUTATION KILLED: an implementation that
-        // promotes the immediate readbacks to gates changes the
-        // transaction's fail surface and fails this assert.
+    fn pll_immediate_poll_tolerates_a_transient_divergence() {
+        // A ONE-read divergence right after the FP0 write does not fail
+        // the transaction: the bounded poll re-reads, the register
+        // converges (a slow latch), and the sequence proceeds. Only a
+        // poll that never converges ([`ACK_POLL_CAP`] reads of a wrong
+        // value) gates — the persistent case is
+        // [`immediate_readback_gate_fires_when_a_write_does_not_land`].
         let mut mmio = ReadFaultMmio::new(REG_FP0_B, 2, 0x0001_0505);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         assert!(
             matches!(result, ModeSetResult::Success(_)),
-            "an immediate-readback divergence is diagnostic data, never a gate"
+            "a transient immediate-readback divergence is absorbed by the bounded poll"
         );
     }
 
     #[test]
     fn readback_mismatch_carries_the_full_divergence_set() {
-        // TWO registers diverge at the final table — FP0 (read 3: 1 =
-        // snapshot, 2 = immediate, 3 = final) and HTOTAL (read 2: 1 =
-        // snapshot, 2 = final). The report must carry BOTH, in table order
-        // (FP0 is the table's first entry, HTOTAL a later one), and the
-        // rollback must still have restored the firmware state. MUTATION
-        // KILLED: the old fail-at-first-divergence loop reports only FP0
-        // (count == 1) and never learns HTOTAL's state — exactly what
-        // blinded the 2026-12-18 MacBook log.
+        // TWO registers diverge at the final table — FP0 and HTOTAL (for
+        // each: read 1 = snapshot, 2 = the gated immediate poll, 3 =
+        // final). The report must carry BOTH, in table order (FP0 is the
+        // table's first entry, HTOTAL a later one), and the rollback must
+        // still have restored the firmware state. MUTATION KILLED: the
+        // old fail-at-first-divergence loop reports only FP0 (count == 1)
+        // and never learns HTOTAL's state — exactly what blinded the
+        // 2026-12-18 MacBook log.
         let mut mmio = MultiReadFaultMmio::new(vec![
             (REG_FP0_B, 3, 0x0003_0808),
-            (REG_HTOTAL_B, 2, 0x0FFF_0FFF),
+            (REG_HTOTAL_B, 3, 0x0FFF_0FFF),
         ]);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
@@ -1753,11 +2113,13 @@ mod tests {
 
     #[test]
     fn transaction_rollback_on_pipe_readback_mismatch() {
-        // PIPECONF reads in the transaction: 1 = snapshot, 2 = interlace
-        // clear, 3 = enable check, 4 = final verification readback. A
-        // read-4 fault with the enable bit clear must roll back AND
-        // restore the firmware's pipe-enabled state.
-        let mut mmio = ReadFaultMmio::new(REG_PIPEBCONF, 4, 0);
+        // PIPECONF reads in the transaction (SEED has the pipe ENABLED,
+        // so the quiesce runs first): 1 = snapshot, 2 = the quiesce ack
+        // after the disable write, 3 = the interlace RMW, 4 = the enable
+        // check, 5 = the final verification readback. A read-5 fault with
+        // the enable bit clear must roll back AND restore the firmware's
+        // pipe-enabled state.
+        let mut mmio = ReadFaultMmio::new(REG_PIPEBCONF, 5, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         assert!(matches!(result, ModeSetResult::PipeReadbackMismatch(_)));
@@ -1774,11 +2136,13 @@ mod tests {
 
     #[test]
     fn transaction_rollback_on_plane_readback_mismatch() {
-        // DSPCNTR reads in the transaction: 1 = snapshot, 2 = enable RMW,
-        // 3 = pixel-format RMW, 4 = final verification readback. A read-4
+        // DSPCNTR reads in the transaction (SEED has the plane ENABLED,
+        // so the quiesce runs first): 1 = snapshot, 2 = the quiesce ack
+        // after the disable write, 3 = the enable RMW, 4 = the
+        // pixel-format RMW, 5 = the final verification readback. A read-5
         // fault with the enable bit clear must roll back AND restore the
         // firmware's plane-enabled state.
-        let mut mmio = ReadFaultMmio::new(REG_DSPBCNTR, 4, 0);
+        let mut mmio = ReadFaultMmio::new(REG_DSPBCNTR, 5, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         assert!(matches!(result, ModeSetResult::PlaneReadbackMismatch(_)));
@@ -1838,5 +2202,267 @@ mod tests {
             0
         );
         assert_eq!(mmio.last_write(REG_DSPBCNTR), Some(0xD900_0000));
+    }
+
+    /// A fake that serves a FIXED value for one register on every read,
+    /// while writes are recorded normally (so the rollback's own write of
+    /// the snapshot value reads back correctly). This models a register
+    /// that accepts writes but never changes — the "VCO stays on" /
+    /// "enable bit stays set" failure the bounded ack polls exist for.
+    struct StickyValueMmio {
+        inner: FakeMmio,
+        reg: u32,
+        value: u32,
+    }
+
+    impl Mmio for StickyValueMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            if reg == self.reg {
+                return self.value;
+            }
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
+    }
+
+    #[test]
+    fn quiesce_precedes_every_pll_write() {
+        // The brief's ordering gate: with the firmware scanout RUNNING
+        // (pipe + plane + LVDS port enabled, DPLL VCO on — the
+        // 2026-12-19 MacBook state), the FIRST writes must be the
+        // upstream DPMS_OFF teardown (plane disable, flush, pipe disable,
+        // LVDS port off, DPLL VCO off — with the bounded waits in their
+        // upstream slots), and no FP0/FP1/DPLL-on write may precede the
+        // pipe disable. On 945 silicon the FP/DPLL and pipe-timing writes
+        // of an enabled pipe are IGNORED — the exact failure the 2026-12-19
+        // hardware log recorded.
+        let vco_on: u32 = 0x9802_6000;
+        let mut mmio = SequenceMmio::new();
+        mmio.inner.set_read(REG_DPLL_B, vco_on);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        let lvds_reenabled = compose_lvds(
+            SEED.lvds & !LVDS_PORT_EN,
+            pll.p2,
+            &Mode::MODE_1280X800_60.sync,
+        );
+        let expected = [
+            Event::Write {
+                reg: REG_DSPBCNTR,
+                value: SEED.dspcntr & !DSPCNTR_ENABLE,
+            },
+            Event::Write {
+                reg: REG_DSPBADDR,
+                value: SEED.fb, // the flush re-writes the live base
+            },
+            Event::WaitVblank,
+            Event::Write {
+                reg: REG_PIPEBCONF,
+                value: SEED.pipeconf & !PIPECONF_ENABLE,
+            },
+            Event::WaitPipeOff,
+            Event::Write {
+                reg: REG_LVDS,
+                value: SEED.lvds & !LVDS_PORT_EN,
+            },
+            Event::Write {
+                reg: REG_DPLL_B,
+                value: vco_on & !DPLL_VCO_ENABLE, // the guarded VCO-off
+            },
+            Event::Write {
+                reg: REG_FP0_B,
+                value: pll.fp0,
+            },
+            Event::Write {
+                reg: REG_FP1_B,
+                value: pll.fp0,
+            },
+            Event::Write {
+                reg: REG_LVDS,
+                value: lvds_reenabled,
+            },
+            Event::Write {
+                reg: REG_DPLL_B,
+                value: pll.dpll,
+            },
+            Event::Write {
+                reg: REG_DPLL_B,
+                value: pll.dpll, // the Gen<4 stability re-write
+            },
+        ];
+        assert_eq!(
+            &mmio.events[..expected.len()],
+            &expected[..],
+            "the quiesce must run, in upstream order, before any PLL write"
+        );
+        // The quiesce waits sit exactly in their upstream slots.
+        assert_eq!(mmio.inner.waits, [WaitOp::Vblank, WaitOp::PipeOff]);
+    }
+
+    #[test]
+    fn quiesce_skipped_when_scanout_already_off() {
+        // Firmware with pipe, plane, LVDS port and VCO all off: the
+        // quiesce must write NOTHING and wait NOTHING — the first write
+        // of the whole transaction is FP0 (the mode program's first
+        // write), and the first three writes are FP0, FP1, LVDS.
+        let mut mmio = SequenceMmio::new();
+        mmio.inner
+            .set_read(REG_PIPEBCONF, SEED.pipeconf & !PIPECONF_ENABLE);
+        mmio.inner
+            .set_read(REG_DSPBCNTR, SEED.dspcntr & !DSPCNTR_ENABLE);
+        mmio.inner.set_read(REG_LVDS, SEED.lvds & !LVDS_PORT_EN);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+
+        assert!(mmio.inner.waits.is_empty(), "no quiesce wait may run");
+        assert_eq!(
+            mmio.events[0],
+            Event::Write {
+                reg: REG_FP0_B,
+                value: solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap().fp0
+            }
+        );
+        assert_eq!(mmio.events[1].write_reg(), Some(REG_FP1_B));
+        assert_eq!(mmio.events[2].write_reg(), Some(REG_LVDS));
+    }
+
+    #[test]
+    fn vco_off_poll_gives_up_fail_closed() {
+        // The 2026-12-19 missing acknowledgment, as a gate: the VCO-off
+        // write is accepted but the VCO-enable bit never clears (a
+        // register that will not take the value). The bounded poll must
+        // give up ([`ACK_POLL_CAP`] reads), report the divergence with
+        // the exact written/actual values, and roll back to the firmware
+        // state — never charge on toward FP0 with the clock still
+        // running.
+        let vco_on: u32 = 0x9802_6000;
+        let mut mmio = StickyValueMmio {
+            inner: seeded_mmio(),
+            reg: REG_DPLL_B,
+            value: vco_on,
+        };
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::DpllReadbackMismatch(report) = result else {
+            panic!("expected DpllReadbackMismatch, got {result:?}")
+        };
+
+        let expected_written = vco_on & !DPLL_VCO_ENABLE;
+        assert_eq!(report.count, 1, "the VCO-off ack is the only divergence");
+        assert_eq!(report.first().reg, REG_DPLL_B);
+        assert_eq!(report.first().expected, expected_written);
+        assert_eq!(report.first().actual, vco_on);
+        // The immediate records the write-time shape: written vs the
+        // value that would not clear.
+        let dpll_off = report.pll_immediate[1].expect("VCO-off immediate recorded");
+        assert_eq!(dpll_off.written, expected_written);
+        assert_eq!(dpll_off.read_back, vco_on);
+        assert_ne!(
+            dpll_off.written, dpll_off.read_back,
+            "match=false in the log"
+        );
+        // No FP write ever happened: the gate stopped the sequence at the
+        // quiesce.
+        assert!(report.pll_immediate[0].is_none(), "FP0 was never written");
+        assert!(report.pll_immediate[2].is_none());
+        assert!(report.pll_immediate[3].is_none());
+        // The rollback restored the firmware state (the sticky DPLL reads
+        // back its own snapshot value, so the restore's DPLL put passes).
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
+        assert_eq!(mmio.inner.read32(REG_DSPBADDR), SEED.fb);
+    }
+
+    #[test]
+    fn pipe_off_ack_stuck_bit_cannot_even_roll_back() {
+        // The pipe-off enable-bit acknowledgment: the disable write is
+        // accepted but PIPECONF keeps reporting the enable bit (the
+        // bounded PIPEDSL settle passed, the bit did not). The bounded
+        // ack must give up and the transaction must NOT program over a
+        // pipe it could not prove stopped — and because the restore's
+        // own disable put requires the same readback proof, the rollback
+        // fails the same way: RestoreFailed(PipeOff), the loudest
+        // possible outcome ("the machine is half-restored, do not trust
+        // the display"). MUTATION KILLED: a "continue anyway" path
+        // reports ReadbackMismatch or Success here instead.
+        let mut mmio = StickyValueMmio {
+            inner: seeded_mmio(),
+            reg: REG_PIPEBCONF,
+            value: SEED.pipeconf, // enable bit stuck set
+        };
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert_eq!(
+            result,
+            ModeSetResult::RestoreFailed(RestoreError::PipeOff),
+            "a stuck pipe-enable bit fails the ack AND the rollback, never the sequence"
+        );
+        // No FP write ever happened: the gate stopped the sequence in the
+        // quiesce.
+        let fp_writes: Vec<u32> = mmio
+            .inner
+            .writes
+            .iter()
+            .filter(|w| w.reg == REG_FP0_B || w.reg == REG_FP1_B)
+            .map(|w| w.value)
+            .collect();
+        assert!(fp_writes.is_empty(), "no PLL divider was written");
+    }
+
+    #[test]
+    fn timing_write_gate_fires_when_a_write_does_not_land() {
+        // The post-quiesce timing gate (brief step f): with the pipe
+        // quiesced, a timing write that never lands is a hardware fault —
+        // the immediate readback poll must give up and fail the
+        // transaction with the named divergence, and the rollback must
+        // restore the firmware state. The seed's HTOTAL is overridden to
+        // a value DIFFERENT from the encoded mode (the raw SEED.htotal
+        // happens to equal the 1280x800 encoding, which would make the
+        // ignored write read back "matching").
+        let stale_htotal: u32 = 0x0123_0456;
+        let mut mmio = IgnoringWriteMmio {
+            inner: seeded_mmio(),
+            ignore_reg: REG_HTOTAL_B,
+        };
+        mmio.inner.set_read(REG_HTOTAL_B, stale_htotal);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+
+        let regs = encode_mode(&Mode::MODE_1280X800_60, 32).unwrap();
+        assert_eq!(report.count, 1, "only HTOTAL diverged");
+        assert_eq!(report.first().reg, REG_HTOTAL_B);
+        assert_eq!(report.first().expected, regs.htotal);
+        assert_eq!(report.first().actual, stale_htotal);
+        // The PLL immediates all converged on the way in (the fake only
+        // ignores HTOTAL), proving the gate fired at the timing write.
+        assert!(report.pll_immediate[0].is_some());
+        assert!(report.pll_immediate[2].is_some());
+        assert!(report.pll_immediate[3].is_some());
+        // The rollback restored the firmware state (the restore's HTOTAL
+        // write of the snapshot value reads back the snapshot value).
+        assert_eq!(mmio.inner.read32(REG_HTOTAL_B), stale_htotal);
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
     }
 }

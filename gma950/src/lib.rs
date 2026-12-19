@@ -822,6 +822,13 @@ fn compose_lvds(live: u32, p2: u32, sync: &PanelSync) -> u32 {
 /// A write the backend refuses aborts the sequence with `None` — a dropped
 /// write must never surface as success (this path has no snapshot, so the
 /// rollback contract lives in [`crate::transaction::modeset_transactional`]).
+///
+/// Real-hardware bring-up must use
+/// [`crate::transaction::modeset_transactional`], not this function: this
+/// variant does not quiesce a firmware-owned scanout first, and on 945
+/// silicon the FP/DPLL and pipe-timing writes of an ENABLED pipe are
+/// ignored (the 2026-12-19 MacBook evidence recorded in
+/// [`crate::transaction`]'s module docs).
 pub fn modeset_pipe_b<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
