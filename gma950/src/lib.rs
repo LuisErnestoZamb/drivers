@@ -36,7 +36,10 @@ pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,
     SourceSize, read_live_state, validate_framebuffer,
 };
-pub use transaction::{ModeSetResult, ModeSnapshot, RestoreError};
+pub use transaction::{
+    ModeSetResult, ModeSnapshot, PLL_IMMEDIATE_LEN, PllImmediate, READBACK_TABLE_LEN,
+    ReadbackDivergence, ReadbackReport, RestoreError,
+};
 // The transactional entry point must be reachable by the kernel-side
 // consumer (the module's own `dead_code` allowance anticipates it): the
 // snapshot → write → readback → rollback sequence is the fail-closed

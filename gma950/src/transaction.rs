@@ -9,9 +9,14 @@
 //!    included — before the first write; computed modeset values are never
 //!    merged into the snapshot
 //! 2. Executes the modeset sequence, aborting into rollback on the first
-//!    refused write
+//!    refused write; each PLL-group write (FP0, DPLL VCO-off, DPLL VCO-on,
+//!    FP1) is followed by an immediate side-effect-free readback recorded
+//!    into the result — a divergence there means the write was already
+//!    ignored/clamped at write time, a match there with a later divergence
+//!    means the register changed after the write
 //! 3. Reads back EVERY programmed register against the exact value the
-//!    transaction wrote
+//!    transaction wrote, COLLECTING every divergence (not stopping at the
+//!    first) so the failure report names the full set
 //! 4. On any failure, restores the snapshot in the upstream disable order
 //!    (plane off → flush → bounded vblank wait → pipe off → bounded
 //!    pipe-off wait → scanned-out values → control words last), every
@@ -318,6 +323,92 @@ pub enum RestoreError {
     Dspcntr,
 }
 
+/// Length of the full-readback table: every register the forward sequence
+/// programs. Bounds [`ReadbackReport`]'s divergence array (one divergence
+/// per table row, at most).
+pub const READBACK_TABLE_LEN: usize = 17;
+
+/// One readback divergence: the register, the exact value the transaction
+/// wrote, and the value read back after the forward sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadbackDivergence {
+    /// The register that read back differently from what was written.
+    pub reg: u32,
+    /// The value the transaction wrote.
+    pub expected: u32,
+    /// The value actually read back.
+    pub actual: u32,
+}
+
+/// What a PLL-group register read back DIRECTLY after its forward write,
+/// before any other register was touched.
+///
+/// The forward sequence records one of these for FP0 (the first write,
+/// made while the firmware's DPLL may still have the VCO enabled and the
+/// pipe live), for the DPLL after its VCO-off write, for the DPLL after
+/// its VCO-on write, and for FP1. A divergence between `written` and
+/// `read_back` means the write was refused, ignored or clamped AT WRITE
+/// TIME; a match here alongside a divergence in the final readback table
+/// means the register CHANGED LATER. The pair distinguishes "write
+/// ignored" from "changed after the write" in one hardware log — the
+/// discriminating data the 2026-12-18 MacBook FP0_B FATAL could not
+/// provide (that log knew only that the final readback differed).
+///
+/// These readbacks are pure diagnostics: they never gate the sequence
+/// (only the final readback table fails the transaction) and the reads
+/// are side-effect-free on the PLL-group registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PllImmediate {
+    /// The register that was written and then read back.
+    pub reg: u32,
+    /// The value the forward sequence wrote.
+    pub written: u32,
+    /// The value read back immediately after the write.
+    pub read_back: u32,
+}
+
+/// Number of PLL-group immediate readbacks the forward sequence records:
+/// FP0, DPLL (VCO off), DPLL (VCO on), FP1.
+pub const PLL_IMMEDIATE_LEN: usize = 4;
+
+/// The full readback report carried by the readback-mismatch results.
+///
+/// The transaction rolls back on a readback divergence exactly as before —
+/// fail-closed behavior is unchanged — but it now READS every programmed
+/// register before rolling back and reports the FULL divergence set, so a
+/// first-register failure no longer hides whether the other sixteen were
+/// fine (the 2026-12-18 MacBook FATAL stopped at FP0_B, the table's first
+/// entry, and the remaining 16 registers were never evaluated). It also
+/// carries the PLL-group immediate readbacks (see [`PllImmediate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadbackReport {
+    /// Every diverging register, in readback-table order. Entries at and
+    /// beyond `count` are zeroed placeholders (`reg == 0` is not a display
+    /// register).
+    pub entries: [ReadbackDivergence; READBACK_TABLE_LEN],
+    /// Number of valid entries: 1..=[`READBACK_TABLE_LEN`] in a real
+    /// readback-mismatch result.
+    pub count: usize,
+    /// PLL-group immediate readbacks, in write order. An entry is `None`
+    /// only when the transaction failed before that write happened — in a
+    /// readback-mismatch result every entry is `Some`, because the
+    /// readback table runs after all PLL-group writes.
+    pub pll_immediate: [Option<PllImmediate>; PLL_IMMEDIATE_LEN],
+}
+
+impl ReadbackReport {
+    /// The first divergence — the one that triggered the rollback and
+    /// classifies the result variant.
+    pub fn first(&self) -> &ReadbackDivergence {
+        &self.entries[0]
+    }
+
+    /// Iterate the valid divergences in readback-table order.
+    pub fn iter(&self) -> impl Iterator<Item = &ReadbackDivergence> {
+        self.entries[..self.count].iter()
+    }
+}
+
 /// ModeSet transaction result - success or specific failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModeSetResult {
@@ -331,19 +422,27 @@ pub enum ModeSetResult {
     LvdsWrite,
     /// Failed to write pipe timing
     PipeTimingWrite,
-    /// Failed to read back pipe state
-    PipeReadbackMismatch,
-    /// Failed to read back plane state
-    PlaneReadbackMismatch,
-    /// Failed to read back DPLL state
-    DpllReadbackMismatch,
+    /// The PIPECONF word read back different from the value the
+    /// transaction wrote; the transaction rolled back. The report carries
+    /// the FULL divergence set and the PLL-group immediate readbacks, not
+    /// just this first divergence.
+    PipeReadbackMismatch(ReadbackReport),
+    /// The plane control word (DSPBCNTR/DSPBADDR) read back different from
+    /// the value the transaction wrote; the transaction rolled back. The
+    /// report carries the FULL divergence set and the PLL-group immediate
+    /// readbacks, not just this first divergence.
+    PlaneReadbackMismatch(ReadbackReport),
+    /// The DPLL read back different from the value the transaction wrote;
+    /// the transaction rolled back. The report carries the FULL divergence
+    /// set and the PLL-group immediate readbacks, not just this first
+    /// divergence.
+    DpllReadbackMismatch(ReadbackReport),
     /// A programmed register (other than the primary DPLL/pipe/plane words
     /// covered by the dedicated variants) read back different from the
-    /// value the transaction wrote; the transaction rolled back.
-    RegReadbackMismatch {
-        /// The register that failed its readback.
-        reg: u32,
-    },
+    /// value the transaction wrote; the transaction rolled back. The
+    /// report carries the FULL divergence set and the PLL-group immediate
+    /// readbacks, not just this first divergence.
+    RegReadbackMismatch(ReadbackReport),
     /// A write in the forward sequence was refused by the MMIO backend; no
     /// value was written, the transaction rolled back, and no mode was set.
     WriteRefused {
@@ -371,15 +470,18 @@ fn rollback<M: Mmio>(
     }
 }
 
-/// Classify a success-path readback mismatch by the register that failed.
-/// The primary DPLL/pipe/plane words keep their dedicated variants; every
-/// other programmed register names itself.
-fn readback_failure(reg: u32) -> ModeSetResult {
-    match reg {
-        REG_DPLL_B => ModeSetResult::DpllReadbackMismatch,
-        REG_PIPEBCONF => ModeSetResult::PipeReadbackMismatch,
-        REG_DSPBCNTR | REG_DSPBADDR => ModeSetResult::PlaneReadbackMismatch,
-        r => ModeSetResult::RegReadbackMismatch { reg: r },
+/// Classify a success-path readback mismatch by the FIRST diverging
+/// register. The primary DPLL/pipe/plane words keep their dedicated
+/// variants; every other programmed register names itself. The report —
+/// the FULL divergence set plus the PLL-group immediate readbacks — rides
+/// every variant, so the classification changes only which headline the
+/// consumer prints, never how much data was collected.
+fn readback_failure(report: ReadbackReport) -> ModeSetResult {
+    match report.entries[0].reg {
+        REG_DPLL_B => ModeSetResult::DpllReadbackMismatch(report),
+        REG_PIPEBCONF => ModeSetResult::PipeReadbackMismatch(report),
+        REG_DSPBCNTR | REG_DSPBADDR => ModeSetResult::PlaneReadbackMismatch(report),
+        _ => ModeSetResult::RegReadbackMismatch(report),
     }
 }
 
@@ -396,7 +498,10 @@ fn readback_failure(reg: u32) -> ModeSetResult {
 /// 8. Write PIPECONF (progressive, then enable)
 /// 9. Write plane control (3 phases)
 /// 10. Write stride, then base (latches plane)
-/// 11. Read back every programmed register against the exact written value
+/// 11. Read back every programmed register against the exact written value,
+///     collecting EVERY divergence into the failure report (never stopping
+///     at the first), alongside the PLL-group immediate readbacks that
+///     separate "write ignored/clamped at write time" from "changed later"
 ///
 /// On any failure after the first write, restore the snapshot in the
 /// upstream disable order (bounded quiescence waits included — a wait
@@ -431,6 +536,16 @@ pub fn modeset_transactional<M: Mmio>(
 
     // 3) FP0, then DPLL with VCO disabled (Linux v2.6.39 lines 4932-4933).
     //    A refused write aborts into rollback, naming the refused register.
+    //    Each write is followed by an IMMEDIATE readback of the register
+    //    just written (see [`PllImmediate`]): a divergence here means the
+    //    write was already ignored or clamped AT WRITE TIME, while a
+    //    match here with a final-table divergence means the register
+    //    changed later. FP0 is written FIRST, while the firmware's DPLL
+    //    may still have the VCO enabled and the pipe live — exactly the
+    //    state the 2026-12-18 MacBook failure happened in. The immediate
+    //    readbacks are diagnostics only: they never gate the sequence,
+    //    and these reads are side-effect-free.
+    let mut pll_immediate = [None; PLL_IMMEDIATE_LEN];
     if mmio.write32(REG_FP0_B, pll.fp0).is_err() {
         return rollback(
             mmio,
@@ -438,6 +553,11 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_FP0_B },
         );
     }
+    pll_immediate[0] = Some(PllImmediate {
+        reg: REG_FP0_B,
+        written: pll.fp0,
+        read_back: mmio.read32(REG_FP0_B),
+    });
     if mmio.write32(REG_DPLL_B, pll.dpll_vco_off).is_err() {
         return rollback(
             mmio,
@@ -445,6 +565,11 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_DPLL_B },
         );
     }
+    pll_immediate[1] = Some(PllImmediate {
+        reg: REG_DPLL_B,
+        written: pll.dpll_vco_off,
+        read_back: mmio.read32(REG_DPLL_B),
+    });
 
     // 4) LVDS read-modify-write (lines 4957-5022); the sync polarity is
     //    derived from the adjusted mode (lines 4543 + 5005-5020), not kept
@@ -467,6 +592,11 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_DPLL_B },
         );
     }
+    pll_immediate[2] = Some(PllImmediate {
+        reg: REG_DPLL_B,
+        written: pll.dpll,
+        read_back: mmio.read32(REG_DPLL_B),
+    });
     if mmio.write32(REG_DPLL_B, pll.dpll).is_err() {
         return rollback(
             mmio,
@@ -483,6 +613,11 @@ pub fn modeset_transactional<M: Mmio>(
             ModeSetResult::WriteRefused { reg: REG_FP1_B },
         );
     }
+    pll_immediate[3] = Some(PllImmediate {
+        reg: REG_FP1_B,
+        written: pll.fp0,
+        read_back: mmio.read32(REG_FP1_B),
+    });
 
     // 7) Pipe timings (lines 5099-5117)
     if mmio.write32(REG_HTOTAL_B, regs.htotal).is_err() {
@@ -649,7 +784,14 @@ pub fn modeset_transactional<M: Mmio>(
     //     verify. Hardware-only divergences are a real-hardware validation
     //     concern (reemplazo#28), never something this wire logic papers
     //     over.
-    let expectations: [(u32, u32); 17] = [
+    //
+    //     EVERY divergence is COLLECTED before the rollback (the reads are
+    //     side-effect-free, so reading the whole table changes no state;
+    //     the rollback and the fail-closed behavior are unchanged). The
+    //     old fail-at-first-divergence loop stopped at FP0_B — the table's
+    //     first entry — in the 2026-12-18 MacBook failure, and the state
+    //     of the other sixteen registers was never learned.
+    let expectations: [(u32, u32); READBACK_TABLE_LEN] = [
         (REG_FP0_B, pll.fp0),
         (REG_FP1_B, pll.fp0),
         (REG_DPLL_B, pll.dpll),
@@ -668,10 +810,36 @@ pub fn modeset_transactional<M: Mmio>(
         (REG_DSPBSTRIDE, regs.dspstride_bytes),
         (REG_DSPBADDR, fb_phys),
     ];
+    let mut divergences = [ReadbackDivergence {
+        reg: 0,
+        expected: 0,
+        actual: 0,
+    }; READBACK_TABLE_LEN];
+    let mut count = 0usize;
     for (reg, expected) in expectations.iter().copied() {
-        if mmio.read32(reg) != expected {
-            return rollback(mmio, &snapshot, readback_failure(reg));
+        let actual = mmio.read32(reg);
+        if actual != expected {
+            // `count` can never reach READBACK_TABLE_LEN here: the loop
+            // walks the READBACK_TABLE_LEN-entry table and increments the
+            // counter at most once per row, so the index is in bounds.
+            divergences[count] = ReadbackDivergence {
+                reg,
+                expected,
+                actual,
+            };
+            count += 1;
         }
+    }
+    if count > 0 {
+        return rollback(
+            mmio,
+            &snapshot,
+            readback_failure(ReadbackReport {
+                entries: divergences,
+                count,
+                pll_immediate,
+            }),
+        );
     }
 
     ModeSetResult::Success(regs)
@@ -684,6 +852,7 @@ mod tests {
     use crate::MmioError;
     use crate::QuiesceStage;
     use crate::WaitOp;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// A full firmware seed: distinct FP0/FP1, a VCO-off DPLL and pipe- AND
@@ -802,6 +971,59 @@ mod tests {
         }
     }
 
+    /// A FakeMmio that faults the Nth read of SEVERAL registers — enough
+    /// to put two divergences into one readback table.
+    struct MultiReadFaultMmio {
+        inner: FakeMmio,
+        /// `(reg, 1-based read-of-reg index, value served for that read)`.
+        faults: Vec<(u32, u32, u32)>,
+        /// Per-register read counters, `(reg, count)` in first-seen order.
+        reads_seen: Vec<(u32, u32)>,
+    }
+
+    impl MultiReadFaultMmio {
+        fn new(faults: Vec<(u32, u32, u32)>) -> Self {
+            Self {
+                inner: seeded_mmio(),
+                faults,
+                reads_seen: Vec::new(),
+            }
+        }
+
+        /// 1-based index of this read of `reg`.
+        fn bump(&mut self, reg: u32) -> u32 {
+            for (r, count) in self.reads_seen.iter_mut() {
+                if *r == reg {
+                    *count += 1;
+                    return *count;
+                }
+            }
+            self.reads_seen.push((reg, 1));
+            1
+        }
+    }
+
+    impl Mmio for MultiReadFaultMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            let n = self.bump(reg);
+            for (r, index, value) in &self.faults {
+                if *r == reg && *index == n {
+                    return *value;
+                }
+            }
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
+    }
+
     /// Fake MMIO that refuses writes to one register — either every write
     /// (`refusals_left = u32::MAX`, a persistent refusal) or only the first
     /// `refusals_left` writes (a one-shot fault). A refused write writes
@@ -820,6 +1042,36 @@ mod tests {
             if reg == self.refuse_reg && self.refusals_left > 0 {
                 self.refusals_left -= 1;
                 return Err(MmioError::WriteRefused { reg });
+            }
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
+    }
+
+    /// A FakeMmio that ACCEPTS writes to one register but DROPS them: the
+    /// write reports `Ok` (the backend performed the access) yet the
+    /// register keeps its current value — the "write ignored by the
+    /// hardware" model of the 2026-12-18 MacBook FP0_B failure (hypothesis
+    /// A: an FP0 write with the DPLL VCO still enabled). Distinct from
+    /// [`RefusingMmio`]: there the backend refuses, here the hardware
+    /// silently ignores.
+    struct IgnoringWriteMmio {
+        inner: FakeMmio,
+        ignore_reg: u32,
+    }
+
+    impl Mmio for IgnoringWriteMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            if reg == self.ignore_reg {
+                return Ok(());
             }
             self.inner.write32(reg, value)
         }
@@ -1063,14 +1315,28 @@ mod tests {
 
     #[test]
     fn transaction_rollback_on_dpll_readback_mismatch() {
-        // DPLL reads in the transaction: 1 = the snapshot, 2 = the final
-        // verification readback. Faulting read 2 with a VCO-clear value
-        // must roll the transaction back AND restore the firmware state
-        // (the once-only fault leaves the rollback's own readbacks honest).
-        let mut mmio = ReadFaultMmio::new(REG_DPLL_B, 2, 0);
+        // DPLL reads in the transaction: 1 = the snapshot, 2 = the
+        // immediate readback after the VCO-off write, 3 = the immediate
+        // readback after the VCO-on write, 4 = the final verification
+        // readback. Faulting read 4 with a VCO-clear value must roll the
+        // transaction back AND restore the firmware state (the once-only
+        // fault leaves the rollback's own readbacks honest).
+        let mut mmio = ReadFaultMmio::new(REG_DPLL_B, 4, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
-        assert!(matches!(result, ModeSetResult::DpllReadbackMismatch));
+        let ModeSetResult::DpllReadbackMismatch(report) = result else {
+            panic!("expected DpllReadbackMismatch, got {result:?}")
+        };
+
+        // The report names the DPLL divergence with the exact values.
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        assert_eq!(report.first().reg, REG_DPLL_B);
+        assert_eq!(report.first().expected, pll.dpll);
+        assert_eq!(report.first().actual, 0);
+        assert_eq!(report.count, 1, "only the DPLL diverged");
+        // The PLL-group immediates were collected on the forward path and
+        // all matched (the fake serves written values).
+        assert!(report.pll_immediate.iter().all(Option::is_some));
 
         assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
@@ -1090,10 +1356,15 @@ mod tests {
         let mut mmio = ReadFaultMmio::new(REG_HTOTAL_B, 2, 0x0FFF_0FFF);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
-        assert_eq!(
-            result,
-            ModeSetResult::RegReadbackMismatch { reg: REG_HTOTAL_B }
-        );
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+        assert_eq!(report.count, 1, "only HTOTAL diverged");
+        assert_eq!(report.first().reg, REG_HTOTAL_B);
+
+        let regs = encode_mode(&Mode::MODE_1280X800_60, 32).unwrap();
+        assert_eq!(report.first().expected, regs.htotal);
+        assert_eq!(report.first().actual, 0x0FFF_0FFF);
 
         assert_eq!(mmio.inner.read32(REG_HTOTAL_B), SEED.htotal);
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
@@ -1103,23 +1374,138 @@ mod tests {
     #[test]
     fn readback_catches_stale_fp0() {
         // FP0 reads in the transaction: 1 = the snapshot, 2 = the
-        // full-readback table. The fault value is a different, plausible
-        // divider — exactly what a dropped FP0 write would read back (a
-        // stale-but-plausible value the four legacy checks never caught,
-        // because the DPLL spot-check only looked at the VCO bit). MUTATION
-        // KILLED: dropping FP0 from the readback table still fails this
-        // assert — the fault hits the rollback's readback and reports
-        // RestoreFailed(Fp0) instead of the success-path mismatch.
-        let mut mmio = ReadFaultMmio::new(REG_FP0_B, 2, 0x0003_0808);
+        // immediate post-write readback, 3 = the full-readback table. The
+        // fault value is a different, plausible divider — exactly what a
+        // dropped FP0 write would read back (a stale-but-plausible value
+        // the four legacy checks never caught, because the DPLL spot-check
+        // only looked at the VCO bit). MUTATION KILLED: dropping FP0 from
+        // the readback table still fails this assert — the fault hits the
+        // rollback's readback and reports RestoreFailed(Fp0) instead of
+        // the success-path mismatch.
+        let mut mmio = ReadFaultMmio::new(REG_FP0_B, 3, 0x0003_0808);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+        assert_eq!(report.count, 1, "only FP0 diverged");
+        assert_eq!(report.first().reg, REG_FP0_B);
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        assert_eq!(report.first().expected, pll.fp0);
+        assert_eq!(report.first().actual, 0x0003_0808);
+
+        // The "changed later" shape: the IMMEDIATE post-write readback
+        // matched (the fault hits only read 3, the final table), while the
+        // final readback diverged — the report lets a consumer tell this
+        // apart from a write that was ignored at write time.
+        let fp0_immediate = report.pll_immediate[0].expect("FP0 immediate recorded");
+        assert_eq!(fp0_immediate.reg, REG_FP0_B);
+        assert_eq!(fp0_immediate.written, pll.fp0);
         assert_eq!(
-            result,
-            ModeSetResult::RegReadbackMismatch { reg: REG_FP0_B }
+            fp0_immediate.read_back, pll.fp0,
+            "the immediate readback matched — the divergence appeared only at the final table"
         );
 
         assert_eq!(mmio.inner.read32(REG_FP0_B), SEED.fp0);
         assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
+    }
+
+    #[test]
+    fn pll_immediate_readback_records_a_write_ignored_at_write_time() {
+        // The 2026-12-18 MacBook shape (hypothesis A): FP0's write is
+        // ACCEPTED by the backend but IGNORED by the hardware — the
+        // register keeps its firmware value. The report must record that
+        // the divergence existed AT WRITE TIME: pll_immediate[0] carries
+        // written = the solved divider, read_back = the firmware's value,
+        // while the final-table divergence carries the same stale actual
+        // value. MUTATION KILLED: a report that only carries the final
+        // divergence cannot distinguish this from "changed later".
+        let ignored_fp0_seed = 0x0001_0505; // deliberately != the solved FP0
+        let mut mmio = IgnoringWriteMmio {
+            inner: seeded_mmio(),
+            ignore_reg: REG_FP0_B,
+        };
+        mmio.inner.set_read(REG_FP0_B, ignored_fp0_seed);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        // Final-table divergence: expected = the written divider, actual =
+        // the firmware value the hardware kept.
+        assert_eq!(report.first().reg, REG_FP0_B);
+        assert_eq!(report.first().expected, pll.fp0);
+        assert_eq!(report.first().actual, ignored_fp0_seed);
+        // Immediate readback: the same divergence, present RIGHT AFTER the
+        // write — proving the write was ignored at write time, not changed
+        // later.
+        let fp0_immediate = report.pll_immediate[0].expect("FP0 immediate recorded");
+        assert_eq!(fp0_immediate.written, pll.fp0);
+        assert_eq!(fp0_immediate.read_back, ignored_fp0_seed);
+        // The DPLL writes were honored (the fake only ignores FP0), so the
+        // DPLL immediates show match=true — the log can separate the two
+        // shapes at a glance.
+        let dpll_off_immediate = report.pll_immediate[1].expect("DPLL immediate recorded");
+        assert_eq!(dpll_off_immediate.written, dpll_off_immediate.read_back);
+        let dpll_on_immediate = report.pll_immediate[2].expect("DPLL immediate recorded");
+        assert_eq!(dpll_on_immediate.written, dpll_on_immediate.read_back);
+    }
+
+    #[test]
+    fn pll_immediate_readback_is_diagnostic_only() {
+        // Faulting the IMMEDIATE post-write readback of FP0 (read 2) must
+        // NOT fail the transaction: the immediate readbacks record data for
+        // the failure report and never gate the sequence — only the final
+        // readback table decides. MUTATION KILLED: an implementation that
+        // promotes the immediate readbacks to gates changes the
+        // transaction's fail surface and fails this assert.
+        let mut mmio = ReadFaultMmio::new(REG_FP0_B, 2, 0x0001_0505);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "an immediate-readback divergence is diagnostic data, never a gate"
+        );
+    }
+
+    #[test]
+    fn readback_mismatch_carries_the_full_divergence_set() {
+        // TWO registers diverge at the final table — FP0 (read 3: 1 =
+        // snapshot, 2 = immediate, 3 = final) and HTOTAL (read 2: 1 =
+        // snapshot, 2 = final). The report must carry BOTH, in table order
+        // (FP0 is the table's first entry, HTOTAL a later one), and the
+        // rollback must still have restored the firmware state. MUTATION
+        // KILLED: the old fail-at-first-divergence loop reports only FP0
+        // (count == 1) and never learns HTOTAL's state — exactly what
+        // blinded the 2026-12-18 MacBook log.
+        let mut mmio = MultiReadFaultMmio::new(vec![
+            (REG_FP0_B, 3, 0x0003_0808),
+            (REG_HTOTAL_B, 2, 0x0FFF_0FFF),
+        ]);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+
+        assert_eq!(report.count, 2, "both divergences must be reported");
+        assert_eq!(report.entries[0].reg, REG_FP0_B, "table order preserved");
+        assert_eq!(report.entries[0].actual, 0x0003_0808);
+        assert_eq!(report.entries[1].reg, REG_HTOTAL_B, "table order preserved");
+        assert_eq!(report.entries[1].actual, 0x0FFF_0FFF);
+        // Expected values are the exact written values.
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        let regs = encode_mode(&Mode::MODE_1280X800_60, 32).unwrap();
+        assert_eq!(report.entries[0].expected, pll.fp0);
+        assert_eq!(report.entries[1].expected, regs.htotal);
+        // Fail-closed behavior is unchanged: the rollback restored the
+        // firmware state.
+        assert_eq!(mmio.inner.read32(REG_FP0_B), SEED.fp0);
+        assert_eq!(mmio.inner.read32(REG_HTOTAL_B), SEED.htotal);
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
     }
 
     #[test]
@@ -1374,7 +1760,7 @@ mod tests {
         let mut mmio = ReadFaultMmio::new(REG_PIPEBCONF, 4, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
-        assert!(matches!(result, ModeSetResult::PipeReadbackMismatch));
+        assert!(matches!(result, ModeSetResult::PipeReadbackMismatch(_)));
 
         assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
         assert_eq!(
@@ -1395,7 +1781,7 @@ mod tests {
         let mut mmio = ReadFaultMmio::new(REG_DSPBCNTR, 4, 0);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
-        assert!(matches!(result, ModeSetResult::PlaneReadbackMismatch));
+        assert!(matches!(result, ModeSetResult::PlaneReadbackMismatch(_)));
 
         assert_eq!(mmio.inner.read32(REG_DPLL_B), SEED.dpll);
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
