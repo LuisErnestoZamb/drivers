@@ -2427,6 +2427,134 @@ mod tests {
         assert!(fp_writes.is_empty(), "no PLL divider was written");
     }
 
+    /// A fake for the rollback-phase pipe-off fault: PIPECONF behaves like
+    /// the seed fake until the mode program's ENABLE write lands — from
+    /// that write on, the register accepts write cycles but never changes,
+    /// reading back the enabled value it stuck at. The forward quiesce's
+    /// disable happens BEFORE any enable write, so it still lands and its
+    /// bounded acknowledgment converges; only the restore's OWN pipe-off
+    /// acknowledgment can fail. DSPBADDR writes are accepted and dropped
+    /// (the [`IgnoringWriteMmio`] model), which fails the forward
+    /// base-write gate AFTER the pipe was re-enabled — so the rollback runs
+    /// with the pipe ENABLED, the state the restore's pipe-off arm exists
+    /// for.
+    struct RollbackStuckPipeMmio {
+        inner: FakeMmio,
+        /// The enabled PIPECONF value the register sticks at; `None` until
+        /// the first write bearing the enable bit.
+        stuck: Option<u32>,
+        /// PIPECONF write cycles the stuck register ignored, in program
+        /// order — the restore's disable attempt is the last one.
+        stuck_ignored: Vec<u32>,
+    }
+
+    impl RollbackStuckPipeMmio {
+        fn new() -> Self {
+            Self {
+                inner: seeded_mmio(),
+                stuck: None,
+                stuck_ignored: Vec::new(),
+            }
+        }
+    }
+
+    impl Mmio for RollbackStuckPipeMmio {
+        fn read32(&mut self, reg: u32) -> u32 {
+            if reg == REG_PIPEBCONF
+                && let Some(value) = self.stuck
+            {
+                return value;
+            }
+            self.inner.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            if reg == REG_DSPBADDR {
+                // Accepted and dropped: reads keep serving the current
+                // value, so only the base-write gate can see the fault.
+                return Ok(());
+            }
+            if reg == REG_PIPEBCONF {
+                if self.stuck.is_some() {
+                    self.stuck_ignored.push(value);
+                    return Ok(());
+                }
+                if value & PIPECONF_ENABLE != 0 {
+                    self.stuck = Some(value);
+                    self.stuck_ignored.push(value);
+                    return Ok(());
+                }
+            }
+            self.inner.write32(reg, value)
+        }
+        fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_vblank()
+        }
+        fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+            self.inner.wait_pipe_off()
+        }
+    }
+
+    #[test]
+    fn rollback_pipe_off_ack_stuck_bit_fails_the_restore() {
+        // The restore-path pipe-off acknowledgment (D-13 review finding on
+        // 3a2c695): the FORWARD quiesce is healthy here — the pipe-off
+        // disable lands, its enable-bit ack converges, and the mode
+        // program runs to its base write, whose readback gate fails (the
+        // dropped DSPBADDR write). The rollback then starts with the pipe
+        // the forward program just re-enabled, and THAT disable's
+        // readback ack is the stuck one: the register keeps the enable
+        // bit, the restore's `put` refuses to trust an enable it cannot
+        // prove cleared, and the transaction reports
+        // RestoreFailed(PipeOff) — "half-restored, do not trust the
+        // display". MUTATION KILLED: a restore that skipped its own
+        // pipe-off readback would complete and the result would be the
+        // forward PlaneReadbackMismatch instead.
+        let mut mmio = RollbackStuckPipeMmio::new();
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert_eq!(
+            result,
+            ModeSetResult::RestoreFailed(RestoreError::PipeOff),
+            "a rollback whose own pipe-off ack fails must report RestoreFailed(PipeOff), never the forward mismatch"
+        );
+
+        // The forward path really ran the mode program on a quiesced
+        // pipe: FP0 and FP1 carry the solved divider. This is what
+        // separates the scenario from
+        // `pipe_off_ack_stuck_bit_cannot_even_roll_back`, where the
+        // forward quiesce ack already fails and no PLL write ever
+        // happens.
+        let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
+        assert!(
+            mmio.inner.write_index(REG_FP0_B, pll.fp0).is_some(),
+            "the forward quiesce acks converged — the mode program wrote FP0"
+        );
+        assert!(
+            mmio.inner.write_index(REG_FP1_B, pll.fp0).is_some(),
+            "the mode program wrote FP1 too"
+        );
+
+        // The register stuck at the forward program's enabled control
+        // word, the restore attempted ITS disable against the stuck bit,
+        // and that disable is the last write cycle the register ignored.
+        let stuck = mmio.stuck.expect("the enable write stuck the register");
+        assert_ne!(stuck & PIPECONF_ENABLE, 0, "the stuck value is enabled");
+        assert_eq!(
+            mmio.stuck_ignored.last(),
+            Some(&(stuck & !PIPECONF_ENABLE)),
+            "the restore's pipe-off disable is the last write the stuck register ignored"
+        );
+
+        // The restore stopped at that ack: its PIPEDSL settle never ran.
+        // The wait log is the forward quiesce's pair plus the restore's
+        // plane-off vblank — the pipe-off slot the restore never reached.
+        assert_eq!(
+            mmio.inner.waits,
+            vec![WaitOp::Vblank, WaitOp::PipeOff, WaitOp::Vblank],
+            "the restore stopped between its plane-off vblank and its pipe-off settle"
+        );
+    }
+
     #[test]
     fn timing_write_gate_fires_when_a_write_does_not_land() {
         // The post-quiesce timing gate (brief step f): with the pipe
