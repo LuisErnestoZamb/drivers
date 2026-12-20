@@ -28,9 +28,9 @@ pub use edid::{
     SyncPolarity, channel_for_dot_khz, parse_base_block,
 };
 pub use power::{
-    PP_CONTROL_BACKLIGHT_ON, PP_CONTROL_UNLOCK_RETRY, PP_CONTROL_VDD_ON, PP_ON, PP_RUNNING,
-    PanelPowerState, PanelTiming, PowerError, PowerRequest, PowerSnapshot, REG_PP_CONTROL,
-    REG_PP_STATUS, is_panel_on, power_operation, read_power_state,
+    PP_CONTROL_BACKLIGHT_ON, PP_CONTROL_UNLOCK_REGS, PP_CONTROL_UNLOCK_RETRY, PP_CONTROL_VDD_ON,
+    PP_ON, PP_RUNNING, PanelPowerState, PanelTiming, PowerError, PowerRequest, PowerSnapshot,
+    REG_PP_CONTROL, REG_PP_STATUS, is_panel_on, power_operation, read_power_state,
 };
 pub use probe::{
     DispPlanePixelFormat, FbExpectation, FbMismatch, LiveState, PipeConf, PipeTiming, PlaneControl,

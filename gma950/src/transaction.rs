@@ -5,7 +5,14 @@
 //! prefixed with the upstream DPMS-off teardown
 //! (`i9xx_crtc_dpms`/`intel_disable_plane`/`intel_disable_pipe`) that the
 //! DRM mode-set helper always ran before `intel_crtc_mode_set` and that a
-//! one-shot bring-up must run for itself.
+//! one-shot bring-up must run for itself. It also reproduces the helper's
+//! LVDS encoder bracket: `intel_lvds_prepare` (intel_lvds.c:399-427) ORs
+//! `PANEL_UNLOCK_REGS` into PP_CONTROL as encoder->prepare — the FIRST
+//! prepare hook the helper runs (drm_crtc_helper.c:385-396), before the
+//! crtc teardown this quiesce reproduces — and `intel_lvds_commit`
+//! (intel_lvds.c:429-452) restores PP_CONTROL as the helper's very last
+//! step (encoder->commit, drm_crtc_helper.c:426), "Undo any unlocking done
+//! in prepare to prevent accidental adjustment of the registers".
 //!
 //! ## Why the quiesce phase exists (2026-12-19 MacBook2,1 evidence)
 //!
@@ -27,25 +34,66 @@
 //! DPMS-off. QEMU (no GMA950, and no firmware-owned scanout) never sees
 //! this, which is why the same sequence passed there.
 //!
+//! ## Why the mode-set register unlock exists (2026-12-19 evidence)
+//!
+//! Upstream sets the PP_CONTROL unlock key (`PANEL_UNLOCK_REGS`,
+//! i915_reg.h:3250) before every mode-set write and clears it after; this
+//! sequence never did. The hardware evidence is consistent with the key
+//! being load-bearing on i945 silicon: the registers whose writes were
+//! IGNORED (FP0_B, FP1_B, DPLL_B, the pipe timings 0x61000..0x61014) are
+//! exactly the flat-panel/pipe mode-set register set, while plane-side
+//! registers landed — and the one write that never read back at all (the
+//! LVDS port-off experiment removed below, written with the pipe off and
+//! no key) targets a register upstream only ever writes under the key.
+//! The prologue below is therefore unconditional (like upstream's
+//! encoder->prepare, which runs whether or not the scanout is live) and
+//! gated like every other write.
+//!
+//! ## Why the quiesce does NOT touch the LVDS port (2026-12-19 removal)
+//!
+//! An earlier revision cleared `LVDS_PORT_EN` during the quiesce; upstream
+//! never does that in a mode set. `intel_lvds_prepare` only unlocks
+//! PP_CONTROL, the helper's `i9xx_crtc_disable` (intel_display.c:3044-3073)
+//! tears down plane → pipe → DPLL with the port ON, and `intel_lvds_enable`
+//! (intel_lvds.c:85) ORs `LVDS_PORT_EN` back as part of commit. The only
+//! upstream PORT_EN clears are the DPMS-off paths (`intel_lvds_disable`,
+//! intel_lvds.c:138; the Ironlake PCH `intel_disable_pch_ports`,
+//! intel_display.c:1661), and neither acks the bit — they stop at a posting
+//! read. The 2026-12-19 hardware run proved the removal is mandatory: with
+//! the pipe off, the port-disable write never read back (reg=0x61180
+//! expected=0x40300300 actual=0xc0300300) and the bounded ack failed the
+//! whole transaction — while LVDS writes demonstrably land with the pipe
+//! on (the same run family's final tables show no 0x61180 divergence). The
+//! step's rationale ("the port must not carry pixels while its clock
+//! source is torn down") is refuted upstream and by silicon: with plane
+//! AND pipe off there is no pixel source regardless. Removing the step
+//! removes a gate whose invariant is false; every other quiesce ack and
+//! the full final expectations table are unchanged.
+//!
 //! The quiesce phase is exactly the upstream teardown, bounded and
 //! fail-closed: the plane goes off (with the `DSPBADDR` flush that latches
 //! the disable, a bounded vblank wait and a bounded enable-bit ack), the
 //! pipe goes off (the bounded `PIPEDSL` settle wait plus a bounded
-//! enable-bit ack), the LVDS port goes off (with an ack), and the DPLL VCO
-//! goes off (with a bounded ack poll — the missing acknowledgment of the
-//! 2026-12-19 run, whose VCO-off write read back VCO-on immediately). A
-//! non-converging ack is a readback divergence: the transaction rolls
-//! back instead of programming over a live pipe.
+//! enable-bit ack), and the DPLL VCO goes off (with a bounded ack poll —
+//! the missing acknowledgment of the 2026-12-19 run, whose VCO-off write
+//! read back VCO-on immediately). A non-converging ack is a readback
+//! divergence: the transaction rolls back instead of programming over a
+//! live pipe.
 //!
 //! ## The transaction
 //!
 //! 1. Snapshots all registers that will be changed, reading the LIVE
-//!    values — the firmware's FP0/FP1/DPLL and its pipe/plane enable bits
-//!    included — before the first write; computed modeset values are never
-//!    merged into the snapshot
-//! 2. QUIESCES the scanout path first (see above), every disable followed
-//!    by a bounded readback ack; a refused write aborts into rollback
-//! 3. Programs the mode (the Linux v2.6.39 `intel_crtc_mode_set()` order,
+//!    values — the firmware's FP0/FP1/DPLL, its pipe/plane enable bits and
+//!    its PP_CONTROL unlock state included — before the first write;
+//!    computed modeset values are never merged into the snapshot
+//! 2. UNLOCKS the mode-set registers: PP_CONTROL |= `PANEL_UNLOCK_REGS`,
+//!    gated by a bounded readback of the FULL written value (upstream's
+//!    `intel_lvds_prepare`, run as encoder->prepare before the helper's
+//!    crtc teardown); a firmware that already holds the key makes this
+//!    write value-identical and the gate passes trivially
+//! 3. QUIESCES the scanout path (see above), every disable followed by a
+//!    bounded readback ack; a refused write aborts into rollback
+//! 4. Programs the mode (the Linux v2.6.39 `intel_crtc_mode_set()` order,
 //!    now running on a proven-quiescent pipe):
 //!    - FP0_B, FP1_B — each followed by an immediate readback that GATES
 //!      the sequence (on a quiesced pipe a non-landing write is a hardware
@@ -57,20 +105,25 @@
 //!      Gen<4 pixel-multiplier stability re-write
 //!    - HTOTAL_B..VSYNC_B, DSPBSIZE/DSPBPOS/PIPESRC, stride and base —
 //!      each followed by an immediate readback that GATES the sequence
-//! 4. Reads back EVERY programmed register against the exact value the
+//! 5. Reads back EVERY programmed register against the exact value the
 //!    transaction wrote, COLLECTING every divergence (not stopping at the
 //!    first) so the failure report names the full set
-//! 5. On any failure, restores the snapshot in the upstream disable order
+//! 6. On success, RELOCKS PP_CONTROL to the EXACT snapshotted value —
+//!    upstream's `intel_lvds_commit` undo, but exact rather than upstream's
+//!    `val & 0x3` mask, which would drop firmware bits it never wrote —
+//!    gated by a bounded readback
+//! 7. On any failure, restores the snapshot in the upstream disable order
 //!    (plane off → flush → bounded vblank wait → pipe off → bounded
-//!    pipe-off wait → scanned-out values → control words last), every
-//!    write verified by readback and every wait bounded — a wait timeout
-//!    fails the restore instead of continuing
+//!    pipe-off wait → scanned-out values → control words → PP_CONTROL
+//!    LAST), every write verified by readback and every wait bounded — a
+//!    wait timeout fails the restore instead of continuing
 //!
-//! Register sequence (Linux v2.6.39 `i9xx_crtc_dpms` DPMS_OFF, then
-//! `intel_crtc_mode_set()`):
+//! Register sequence (Linux v2.6.39 `intel_lvds_prepare`, then
+//! `i9xx_crtc_dpms` DPMS_OFF, then `intel_crtc_mode_set()`, then
+//! `intel_lvds_commit`):
+//! - PP_CONTROL |= PANEL_UNLOCK_REGS (gated readback)
 //! - quiesce: DSPBCNTR disable (+ flush + vblank wait + ack), PIPEBCONF
-//!   disable (+ PIPEDSL settle + ack), LVDS port disable (+ ack), DPLL_B
-//!   VCO disable (+ ack)
+//!   disable (+ PIPEDSL settle + ack), DPLL_B VCO disable (+ ack)
 //! - FP0_B, FP1_B (gated immediate readbacks)
 //! - LVDS RMW
 //! - DPLL_B (VCO on, ack poll) - Gen<4 re-write
@@ -79,6 +132,8 @@
 //! - PIPEBCONF (progressive clear, then enable)
 //! - DSPBCNTR (fresh, enable, pixel format)
 //! - DSPBSTRIDE, DSPBADDR (stride, then base latches plane; both gated)
+//! - full readback table; then PP_CONTROL restored to the exact snapshot
+//!   value (gated)
 
 #![warn(missing_docs)]
 // Function is used by kernel-side consumer, not by host tests
@@ -86,10 +141,10 @@
 
 use super::{
     DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA,
-    DSPCNTR_ENABLE, LVDS_PORT_EN, Mmio, Mode, ModeRegs, PIPECONF_ENABLE,
-    PIPECONF_INTERLACE_W_FIELD_INDICATION, PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR,
-    REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B,
-    REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_VBLANK_B, REG_VSYNC_B,
+    DSPCNTR_ENABLE, Mmio, Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION,
+    PP_CONTROL_UNLOCK_REGS, PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR,
+    REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B,
+    REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_PP_CONTROL, REG_VBLANK_B, REG_VSYNC_B,
     REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
 };
 
@@ -103,6 +158,11 @@ use super::{
 /// to prevent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeSnapshot {
+    /// Live PP_CONTROL panel-power register — the mode-set register unlock
+    /// key's RMW source and the value both the success-path relock and the
+    /// rollback must put back exactly (the rollback restores it LAST; see
+    /// [`ModeSnapshot::restore`]).
+    pub pp_control: u32,
     /// Live FP0_B PLL N/M1/M2/P1 register value.
     pub fp0: u32,
     /// Live FP1_B register value (restored from its own capture, never
@@ -144,12 +204,15 @@ impl ModeSnapshot {
     /// Read the live state of all registers that the modeset will modify.
     ///
     /// This must be called BEFORE any write to establish what we're
-    /// replacing. The raw FP0_B/FP1_B/DPLL_B values are captured too: the
-    /// modeset replaces them, so rollback must remember what the firmware
-    /// had — deriving them from the computed PLL struct would restore the
-    /// new clock instead of the firmware's.
+    /// replacing. The raw FP0_B/FP1_B/DPLL_B and PP_CONTROL values are
+    /// captured too: the modeset replaces (or unlocks/relocks) them, so
+    /// rollback must remember what the firmware had — deriving them from
+    /// the computed PLL struct would restore the new clock instead of the
+    /// firmware's, and deriving PP_CONTROL from the unlocked value would
+    /// leave the mode-set registers permanently unlocked.
     pub fn read<M: Mmio>(mmio: &mut M) -> Self {
         Self {
+            pp_control: mmio.read32(REG_PP_CONTROL),
             fp0: mmio.read32(REG_FP0_B),
             fp1: mmio.read32(REG_FP1_B),
             dpll: mmio.read32(REG_DPLL_B),
@@ -214,10 +277,20 @@ impl ModeSnapshot {
     /// 3. With plane and pipe proven off it is safe to restore the stride,
     ///    base, source, timing and clock values — a transient stride/base
     ///    pair can no longer be scanned out. The original control words go
-    ///    back LAST, exact (the firmware's enable bits included), in the
+    ///    back exact (the firmware's enable bits included), in the
     ///    upstream enable order pipe-then-plane (`intel_enable_pipe` lines
     ///    1495-1522, `intel_enable_plane` lines 1571-1585), so the restored
     ///    plane never runs against an unclocked pipe.
+    /// 4. PP_CONTROL goes back ABSOLUTELY LAST, exact. The forward
+    ///    transaction unlocked the mode-set registers
+    ///    ([`PP_CONTROL_UNLOCK_REGS`]); if that unlock is what lets the
+    ///    FP/timing writes land on this silicon (the 2026-12-19
+    ///    hypothesis), restoring the scanned-out values with the lock
+    ///    already back would silently no-op them. Every `put` above
+    ///    therefore runs under the still-set key, and the lock restore is
+    ///    the restore's FINAL write — the same slot upstream gives it
+    ///    (encoder->commit is the helper's last step,
+    ///    drm_crtc_helper.c:426).
     ///
     /// The quiescence contract is ENFORCED BY THE API, not delegated:
     /// every [`Mmio`] implementor must provide [`Mmio::wait_vblank`] and
@@ -306,7 +379,7 @@ impl ModeSnapshot {
         Self::put(mmio, REG_DPLL_B, self.dpll, RestoreError::Dpll)?;
         Self::put(mmio, REG_FP0_B, self.fp0, RestoreError::Fp0)?;
 
-        // 10) Original control words LAST, exact captured values — the
+        // 10) Original control words, exact captured values — the
         //    firmware's enable bits are restored as they were, never
         //    cleared. Upstream's enable order is pipe first, plane second
         //    (intel_enable_pipe lines 1495-1522, called at
@@ -314,6 +387,21 @@ impl ModeSnapshot {
         //    1571-1585, called at line 5158).
         Self::put(mmio, REG_PIPEBCONF, self.pipeconf, RestoreError::Pipeconf)?;
         Self::put(mmio, REG_DSPBCNTR, self.dspcntr, RestoreError::Dspcntr)?;
+
+        // 11) PP_CONTROL LAST — the mode-set register unlock the forward
+        //     prologue set. INVARIANT: this is the restore's final write.
+        //     Every value above was written while the unlock key was still
+        //     set; if the unlock is what makes FP/timing writes land on
+        //     this silicon (the 2026-12-19 hardware hypothesis), restoring
+        //     them with the lock already back would silently no-op them.
+        //     The value is the EXACT snapshot — the firmware's own key
+        //     state included — never a masked fragment.
+        Self::put(
+            mmio,
+            REG_PP_CONTROL,
+            self.pp_control,
+            RestoreError::PpControl,
+        )?;
 
         Ok(())
     }
@@ -367,6 +455,10 @@ pub enum RestoreError {
     Pipeconf,
     /// Failed to restore the original DSPBCNTR.
     Dspcntr,
+    /// Failed to restore the original PP_CONTROL (the mode-set register
+    /// unlock key's register). The restore runs it LAST — see
+    /// [`ModeSnapshot::restore`] step 11 for why it cannot run earlier.
+    PpControl,
 }
 
 /// Length of the full-readback table: every register the forward sequence
@@ -615,35 +707,45 @@ fn gate_failure(
 
 /// Execute a transactional modeset with rollback on failure.
 ///
-/// Follows Linux v2.6.39 `intel_display.c`: the DPMS-off teardown
-/// (`i9xx_crtc_dpms`, `intel_disable_plane`, `intel_disable_pipe`) that the
-/// DRM helper ran before `intel_crtc_mode_set`, then the mode-set itself:
-/// 1. Snapshot live state
-/// 2. QUIESCE the firmware-owned scanout (the 2026-12-19 MacBook finding:
+/// Follows Linux v2.6.39 `intel_lvds_prepare`, then `intel_display.c`'s
+/// DPMS-off teardown (`i9xx_crtc_dpms`, `intel_disable_plane`,
+/// `intel_disable_pipe`) that the DRM helper ran before
+/// `intel_crtc_mode_set`, then the mode-set itself, then
+/// `intel_lvds_commit`'s relock:
+/// 1. Snapshot live state (PP_CONTROL included)
+/// 2. UNLOCK the mode-set registers: PP_CONTROL |= `PANEL_UNLOCK_REGS`
+///    (upstream `intel_lvds_prepare`, run as encoder->prepare before the
+///    helper's crtc teardown), gated by a bounded readback of the full
+///    written value
+/// 3. QUIESCE the firmware-owned scanout (the 2026-12-19 MacBook finding:
 ///    an enabled pipe makes the hardware ignore FP/DPLL and pipe-timing
 ///    writes): plane off (+ flush + bounded vblank wait + enable-bit ack),
-///    pipe off (+ bounded PIPEDSL settle + enable-bit ack), LVDS port off
-///    (+ ack), DPLL VCO off (+ bounded ack poll). Every ack is bounded and
-///    fail-closed — a non-converging ack is a readback divergence.
-/// 3. Write FP0, FP1 (each immediate readback now GATES), LVDS (RMW),
+///    pipe off (+ bounded PIPEDSL settle + enable-bit ack), DPLL VCO off
+///    (+ bounded ack poll). Every ack is bounded and fail-closed — a
+///    non-converging ack is a readback divergence. The LVDS port is NOT
+///    touched: upstream's mode set never clears PORT_EN (see the module
+///    docs for the 2026-12-19 removal).
+/// 4. Write FP0, FP1 (each immediate readback now GATES), LVDS (RMW),
 ///    DPLL VCO on (bounded ack poll; Gen3 has no lock bit — the ack is the
 ///    VCO-enable bit reading back set), the Gen<4 stability re-write,
 ///    pipe timings, size/source registers, PIPECONF, plane control words,
 ///    stride, base (the timing/size/stride/base writes each carry a gated
 ///    immediate readback too)
-/// 4. Read back every programmed register against the exact written value,
+/// 5. Read back every programmed register against the exact written value,
 ///    collecting EVERY divergence into the failure report (never stopping
 ///    at the first), alongside the PLL-group immediate readbacks that
 ///    separate "write ignored/clamped at write time" from "changed later"
+/// 6. On success, relock PP_CONTROL to the exact snapshotted value
+///    (upstream `intel_lvds_commit`'s undo), gated by a bounded readback
 ///
 /// On any failure after the first write, restore the snapshot in the
 /// upstream disable order (bounded quiescence waits included — a wait
 /// timeout fails the rollback as
-/// [`ModeSetResult::RestoreFailed`]`(`[`RestoreError::Quiesce`]`)`) and
-/// report the failure — or, when the rollback itself fails,
-/// [`ModeSetResult::RestoreFailed`]. A write the backend refuses aborts
-/// the sequence immediately into rollback: a dropped write must never
-/// surface as success.
+/// [`ModeSetResult::RestoreFailed`]`(`[`RestoreError::Quiesce`]`)`, and
+/// PP_CONTROL is the restore's LAST write) and report the failure — or,
+/// when the rollback itself fails, [`ModeSetResult::RestoreFailed`]. A
+/// write the backend refuses aborts the sequence immediately into
+/// rollback: a dropped write must never surface as success.
 pub fn modeset_transactional<M: Mmio>(
     mmio: &mut M,
     mode: &Mode,
@@ -668,6 +770,42 @@ pub fn modeset_transactional<M: Mmio>(
     let snapshot = ModeSnapshot::read(mmio);
 
     let mut pll_immediate = [None; PLL_IMMEDIATE_LEN];
+
+    // ---- Mode-set register unlock (upstream `intel_lvds_prepare`,
+    //      intel_lvds.c:399-427) ----
+    // Upstream ORs `PANEL_UNLOCK_REGS` into PP_CONTROL as encoder->prepare —
+    // the FIRST prepare hook the DRM helper runs (drm_crtc_helper.c:385-396,
+    // before the crtc teardown our quiesce reproduces) — and undoes it as
+    // the helper's very last step (`intel_lvds_commit`, encoder->commit at
+    // drm_crtc_helper.c:426: "Undo any unlocking done in prepare to prevent
+    // accidental adjustment of the registers"). This sequence never did,
+    // and the 2026-12-19 hardware runs are consistent with the key being
+    // load-bearing on i945: the ignored writes (FP0_B/FP1_B/DPLL_B, the
+    // pipe timings 0x61000..0x61014) are exactly the mode-set register set
+    // while plane-side registers landed, and the one write that never read
+    // back at all — the LVDS port-off experiment, since removed — was
+    // issued with the pipe off and no key. RMW: only the key is ORed, the
+    // firmware's low bits are never touched. Gated like every other write:
+    // `poll_equal` on the FULL written value; a firmware that already
+    // holds the key makes the write value-identical and the gate passes
+    // trivially. Unconditional, like upstream's encoder->prepare.
+    let pp_unlocked = snapshot.pp_control | PP_CONTROL_UNLOCK_REGS;
+    if mmio.write32(REG_PP_CONTROL, pp_unlocked).is_err() {
+        return rollback(
+            mmio,
+            &snapshot,
+            ModeSetResult::WriteRefused {
+                reg: REG_PP_CONTROL,
+            },
+        );
+    }
+    if let Err(actual) = poll_equal(mmio, REG_PP_CONTROL, pp_unlocked) {
+        return rollback(
+            mmio,
+            &snapshot,
+            gate_failure(REG_PP_CONTROL, pp_unlocked, actual, &pll_immediate),
+        );
+    }
 
     // ---- Quiesce (upstream DPMS_OFF teardown, bounded + fail-closed) ----
     // The 2026-12-19 MacBook evidence: with the firmware's pipe B still
@@ -758,30 +896,28 @@ pub fn modeset_transactional<M: Mmio>(
         }
     }
 
-    // Q3) LVDS port off. The 2026-12-19 log proves LVDS writes are
-    //     accepted while the pipe runs (the final table's LVDS entry
-    //     matched), but the port must not carry pixels while its clock
-    //     source is torn down; upstream's encoder DPMS-off clears
-    //     LVDS_PORT_EN with a posting read. The pair-power bits are left
-    //     exactly as the firmware set them — [`compose_lvds`] re-derives
-    //     the A0-A2/CLKA and (p2-dependent) B0-B3/CLKB pairs at re-enable.
-    if snapshot.lvds & LVDS_PORT_EN != 0 {
-        let lvds_off = snapshot.lvds & !LVDS_PORT_EN;
-        if mmio.write32(REG_LVDS, lvds_off).is_err() {
-            return rollback(
-                mmio,
-                &snapshot,
-                ModeSetResult::WriteRefused { reg: REG_LVDS },
-            );
-        }
-        if let Err(actual) = poll_bit_clear(mmio, REG_LVDS, LVDS_PORT_EN) {
-            return rollback(
-                mmio,
-                &snapshot,
-                gate_failure(REG_LVDS, lvds_off, actual, &pll_immediate),
-            );
-        }
-    }
+    // Q3 — the LVDS port-off step is REMOVED (2026-12-19). Upstream never
+    //     clears LVDS_PORT_EN in a mode set: `intel_lvds_prepare` only
+    //     unlocks PP_CONTROL (intel_lvds.c:399-427), the helper's
+    //     `i9xx_crtc_disable` tears down plane → pipe → DPLL with the port
+    //     ON (intel_display.c:3044-3073), and `intel_lvds_enable` ORs
+    //     PORT_EN back at commit (intel_lvds.c:85). The only upstream
+    //     PORT_EN clears are the DPMS-off paths (`intel_lvds_disable`,
+    //     intel_lvds.c:138; Ironlake's `intel_disable_pch_ports`,
+    //     intel_display.c:1661) and neither acks the bit. The rationale
+    //     this step carried — "the port must not carry pixels while its
+    //     clock source is torn down" — is refuted upstream and by silicon:
+    //     with plane AND pipe off there is no pixel source regardless, and
+    //     the 2026-12-19 hardware run proved the port-disable write does
+    //     not read back with the pipe off (reg=0x61180 expected=0x40300300
+    //     actual=0xc0300300 — the bounded ack failed the whole transaction)
+    //     while LVDS writes demonstrably land with the pipe on (the same
+    //     run family's final tables show no 0x61180 divergence). Removing
+    //     the step removes a gate whose invariant is false; every other
+    //     quiesce ack, the post-quiesce write gates and the full final
+    //     expectations table are unchanged. REG_LVDS is still written —
+    //     once, by the mode program's RMW below — and still restored by
+    //     the rollback.
 
     // Q4) DPLL VCO off (upstream's guarded DPMS-off DPLL disable) — the
     //     acknowledgment the 2026-12-19 run was missing: its VCO-off
@@ -902,12 +1038,18 @@ pub fn modeset_transactional<M: Mmio>(
         }
     }
 
-    // 3) LVDS read-modify-write (lines 4957-5022) — the live value is read
-    //    AFTER the quiesce, so the port-enable bit re-composed here is the
-    //    only change the quiesce made (compose_lvds ORs LVDS_PORT_EN back
-    //    on: "The LVDS pin pair needs to be on before the DPLLs are
-    //    enabled"). The sync polarity is derived from the adjusted mode
-    //    (lines 4543 + 5005-5020), not kept from the live value.
+    // 3) LVDS read-modify-write (lines 4957-5022). The quiesce never
+    //    touches REG_LVDS — upstream's mode set does not either (see the
+    //    Q3 removal note above) — so the live value read here is exactly
+    //    the firmware's, and compose_lvds derives everything from it and
+    //    the mode: the port enable ("The LVDS pin pair needs to be on
+    //    before the DPLLs are enabled"), the pipe-B select, the
+    //    p2-dependent pair power. The sync polarity is derived from the
+    //    adjusted mode (lines 4543 + 5005-5020), not kept from the live
+    //    value. The mode-set registers are unlocked here (the prologue's
+    //    key is still set) — upstream's precondition for every mode-set
+    //    write, and the first time this RMW runs with the pipe off it
+    //    runs under that same key.
     let lvds_live = mmio.read32(REG_LVDS);
     let lvds_new = compose_lvds(lvds_live, pll.p2, &mode.sync);
     if mmio.write32(REG_LVDS, lvds_new).is_err() {
@@ -1181,6 +1323,31 @@ pub fn modeset_transactional<M: Mmio>(
         );
     }
 
+    // ---- Relock (upstream `intel_lvds_commit`, intel_lvds.c:429-452) ----
+    // The mode program is verified; undo the prologue's unlock. Upstream
+    // writes `val & 0x3` — a mask that would silently DROP every firmware
+    // bit above bit 1 — so this restore is the EXACT snapshotted value
+    // instead, including whatever key state the firmware had. Gated like
+    // every write; a relock that will not land is a readback divergence
+    // and rolls the transaction back, leaving PP_CONTROL as the rollback's
+    // final write (see `ModeSnapshot::restore` step 11).
+    if mmio.write32(REG_PP_CONTROL, snapshot.pp_control).is_err() {
+        return rollback(
+            mmio,
+            &snapshot,
+            ModeSetResult::WriteRefused {
+                reg: REG_PP_CONTROL,
+            },
+        );
+    }
+    if let Err(actual) = poll_equal(mmio, REG_PP_CONTROL, snapshot.pp_control) {
+        return rollback(
+            mmio,
+            &snapshot,
+            gate_failure(REG_PP_CONTROL, snapshot.pp_control, actual, &pll_immediate),
+        );
+    }
+
     ModeSetResult::Success(regs)
 }
 
@@ -1188,6 +1355,7 @@ pub fn modeset_transactional<M: Mmio>(
 mod tests {
     use super::*;
     use crate::FakeMmio;
+    use crate::LVDS_PORT_EN;
     use crate::MmioError;
     use crate::QuiesceStage;
     use crate::WaitOp;
@@ -1198,8 +1366,12 @@ mod tests {
     /// plane-enabled control words — exactly the live state a rollback must
     /// be able to put back. EVERY snapshot register carries its own distinct
     /// nonzero value, so the exact-sequence test fails on any cross-wiring
-    /// of captured values, not just on missing writes.
+    /// of captured values, not just on missing writes. PP_CONTROL deliberately
+    /// does NOT hold the unlock key: the prologue's RMW must be a real
+    /// change (snapshot | key != snapshot), and a restore that leaves the
+    /// key set fails the exact-value asserts.
     const SEED: SeedState = SeedState {
+        pp_control: 0x0000_0007, // VDD + backlight + unlock-retry, no key
         fp0: 0x0002_0D07,
         // Deliberately different from fp0: a restore that writes FP0 into
         // FP1 fails this seed.
@@ -1223,6 +1395,7 @@ mod tests {
 
     /// The seeded firmware values, so test assertions name them.
     struct SeedState {
+        pp_control: u32,
         fp0: u32,
         fp1: u32,
         dpll: u32,
@@ -1245,6 +1418,7 @@ mod tests {
     /// A FakeMmio carrying the full firmware seed.
     fn seeded_mmio() -> FakeMmio {
         let mut mmio = FakeMmio::new();
+        mmio.set_read(REG_PP_CONTROL, SEED.pp_control);
         mmio.set_read(REG_FP0_B, SEED.fp0);
         mmio.set_read(REG_FP1_B, SEED.fp1);
         mmio.set_read(REG_DPLL_B, SEED.dpll);
@@ -1447,10 +1621,15 @@ mod tests {
 
     /// A FakeMmio that records writes and quiescence waits into one
     /// program-order event log, so a test can assert the restore's exact
-    /// sequence (waits included), not just counts.
+    /// sequence (waits included), not just counts. Optionally refuses a
+    /// bounded number of writes to one register (recorded as NO event — a
+    /// refused write never landed), which lets a rollback-order test
+    /// trigger the rollback without giving up the event log.
     struct SequenceMmio {
         inner: FakeMmio,
         events: Vec<Event>,
+        refuse_reg: u32,
+        refusals_left: u32,
     }
 
     impl SequenceMmio {
@@ -1458,6 +1637,18 @@ mod tests {
             Self {
                 inner: seeded_mmio(),
                 events: Vec::new(),
+                refuse_reg: 0,
+                refusals_left: 0,
+            }
+        }
+
+        /// A `SequenceMmio` whose FIRST write to `reg` is refused by the
+        /// backend (performed never, recorded never).
+        fn with_one_shot_refusal(reg: u32) -> Self {
+            Self {
+                refuse_reg: reg,
+                refusals_left: 1,
+                ..Self::new()
             }
         }
     }
@@ -1467,6 +1658,10 @@ mod tests {
             self.inner.read32(reg)
         }
         fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
+            if reg == self.refuse_reg && self.refusals_left > 0 {
+                self.refusals_left -= 1;
+                return Err(MmioError::WriteRefused { reg });
+            }
             self.events.push(Event::Write { reg, value });
             self.inner.write32(reg, value)
         }
@@ -1564,6 +1759,7 @@ mod tests {
 
         // The snapshot reads LIVE values before any write.
         let snap = ModeSnapshot::read(&mut mmio);
+        assert_eq!(snap.pp_control, SEED.pp_control);
         assert_eq!(snap.fp0, SEED.fp0);
         assert_eq!(snap.fp1, SEED.fp1);
         assert_eq!(snap.dpll, SEED.dpll);
@@ -1573,9 +1769,14 @@ mod tests {
         assert_eq!(snap.dspcntr, SEED.dspcntr, "plane-enable bit captured");
         assert_eq!(snap.fb_base, SEED.fb);
 
-        // Clobber the registers the way the modeset does.
+        // Clobber the registers the way the modeset does — the unlock
+        // prologue included: PP_CONTROL ends the forward sequence holding
+        // the snapshot value OR the unlock key, and the restore must put
+        // the EXACT snapshot value back.
         let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
         let regs = encode_mode(&Mode::MODE_1280X800_60, 32).unwrap();
+        mmio.write32(REG_PP_CONTROL, SEED.pp_control | PP_CONTROL_UNLOCK_REGS)
+            .unwrap();
         mmio.write32(REG_FP0_B, pll.fp0).unwrap();
         mmio.write32(REG_FP1_B, pll.fp0).unwrap();
         mmio.write32(REG_DPLL_B, pll.dpll).unwrap();
@@ -1608,6 +1809,11 @@ mod tests {
             "firmware's plane-enabled state restored exactly"
         );
         assert_eq!(mmio.read32(REG_DSPBADDR), SEED.fb);
+        assert_eq!(
+            mmio.read32(REG_PP_CONTROL),
+            SEED.pp_control,
+            "the unlock key is undone exactly — no firmware bit dropped, no key left set"
+        );
     }
 
     #[test]
@@ -1880,8 +2086,11 @@ mod tests {
         // disable write (1617) → DSPBADDR flush (1618) → wait_for_vblank
         // (1619); intel_disable_pipe = disable write (1557) →
         // wait_for_pipe_off (1560); then the scanned-out values (stride →
-        // base → source/size → timings V→H → clock/port), control words
-        // LAST (pipe, then plane).
+        // base → source/size → timings V→H → clock/port), the control
+        // words (pipe, then plane), and PP_CONTROL ABSOLUTELY LAST — every
+        // value above is written while the unlock key is still set, so
+        // restoring it earlier could silently no-op the scanned-out
+        // writes (see `ModeSnapshot::restore` step 11).
         let mut mmio = SequenceMmio::new();
         let snapshot = ModeSnapshot::read(&mut mmio);
 
@@ -1971,6 +2180,10 @@ mod tests {
                 reg: REG_DSPBCNTR,
                 value: SEED.dspcntr,
             },
+            Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control,
+            },
         ];
         assert_eq!(mmio.events, expected);
         // The fake's own wait log agrees with the interleaved sequence.
@@ -2057,16 +2270,20 @@ mod tests {
         // (upstream's early returns): the first write is the stride value,
         // not a control word. The final control-word restore still runs —
         // it must, the end state is the exact firmware state — so the LAST
-        // two writes are the control words (pipe, then plane).
+        // three writes are the control words (pipe, then plane) and the
+        // PP_CONTROL lock restore, in that order.
         assert!(mmio.waits.is_empty());
         assert_eq!(mmio.writes[0].reg, REG_DSPBSTRIDE);
         assert!(
-            !mmio.writes[..mmio.writes.len() - 2]
+            !mmio.writes[..mmio.writes.len() - 3]
                 .iter()
-                .any(|w| w.reg == REG_PIPEBCONF || w.reg == REG_DSPBCNTR)
+                .any(|w| w.reg == REG_PIPEBCONF
+                    || w.reg == REG_DSPBCNTR
+                    || w.reg == REG_PP_CONTROL)
         );
-        assert_eq!(mmio.writes[mmio.writes.len() - 2].reg, REG_PIPEBCONF);
-        assert_eq!(mmio.writes[mmio.writes.len() - 1].reg, REG_DSPBCNTR);
+        assert_eq!(mmio.writes[mmio.writes.len() - 3].reg, REG_PIPEBCONF);
+        assert_eq!(mmio.writes[mmio.writes.len() - 2].reg, REG_DSPBCNTR);
+        assert_eq!(mmio.writes[mmio.writes.len() - 1].reg, REG_PP_CONTROL);
         // Every captured value still round-trips.
         assert_eq!(mmio.read32(REG_DSPBSTRIDE), SEED.stride);
         assert_eq!(mmio.read32(REG_HTOTAL_B), SEED.htotal);
@@ -2237,13 +2454,17 @@ mod tests {
     fn quiesce_precedes_every_pll_write() {
         // The brief's ordering gate: with the firmware scanout RUNNING
         // (pipe + plane + LVDS port enabled, DPLL VCO on — the
-        // 2026-12-19 MacBook state), the FIRST writes must be the
+        // 2026-12-19 MacBook state), the FIRST writes must be the unlock
+        // prologue (PP_CONTROL |= PANEL_UNLOCK_REGS) followed by the
         // upstream DPMS_OFF teardown (plane disable, flush, pipe disable,
-        // LVDS port off, DPLL VCO off — with the bounded waits in their
-        // upstream slots), and no FP0/FP1/DPLL-on write may precede the
-        // pipe disable. On 945 silicon the FP/DPLL and pipe-timing writes
-        // of an enabled pipe are IGNORED — the exact failure the 2026-12-19
-        // hardware log recorded.
+        // DPLL VCO off — with the bounded waits in their upstream slots),
+        // and no FP0/FP1/DPLL-on write may precede the pipe disable. On
+        // 945 silicon the FP/DPLL and pipe-timing writes of an enabled
+        // pipe are IGNORED — the exact failure the 2026-12-19 hardware
+        // log recorded. The quiesce writes NO LVDS register: the
+        // port-off step was REMOVED (upstream never clears PORT_EN in a
+        // mode set — see the module docs), so REG_LVDS is untouched until
+        // the mode program's RMW.
         let vco_on: u32 = 0x9802_6000;
         let mut mmio = SequenceMmio::new();
         mmio.inner.set_read(REG_DPLL_B, vco_on);
@@ -2255,12 +2476,16 @@ mod tests {
         );
 
         let pll = solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap();
-        let lvds_reenabled = compose_lvds(
-            SEED.lvds & !LVDS_PORT_EN,
-            pll.p2,
-            &Mode::MODE_1280X800_60.sync,
-        );
+        // The port was never taken down, so the RMW composes from the
+        // firmware's live value. (compose_lvds ORs PORT_EN back on, so
+        // this is value-identical to composing from a port-off value —
+        // but the port-off intermediate state no longer exists.)
+        let lvds_reenabled = compose_lvds(SEED.lvds, pll.p2, &Mode::MODE_1280X800_60.sync);
         let expected = [
+            Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control | PP_CONTROL_UNLOCK_REGS, // the unlock prologue
+            },
             Event::Write {
                 reg: REG_DSPBCNTR,
                 value: SEED.dspcntr & !DSPCNTR_ENABLE,
@@ -2275,10 +2500,6 @@ mod tests {
                 value: SEED.pipeconf & !PIPECONF_ENABLE,
             },
             Event::WaitPipeOff,
-            Event::Write {
-                reg: REG_LVDS,
-                value: SEED.lvds & !LVDS_PORT_EN,
-            },
             Event::Write {
                 reg: REG_DPLL_B,
                 value: vco_on & !DPLL_VCO_ENABLE, // the guarded VCO-off
@@ -2307,7 +2528,7 @@ mod tests {
         assert_eq!(
             &mmio.events[..expected.len()],
             &expected[..],
-            "the quiesce must run, in upstream order, before any PLL write"
+            "the unlock + quiesce must run, in upstream order, before any PLL write"
         );
         // The quiesce waits sit exactly in their upstream slots.
         assert_eq!(mmio.inner.waits, [WaitOp::Vblank, WaitOp::PipeOff]);
@@ -2316,9 +2537,12 @@ mod tests {
     #[test]
     fn quiesce_skipped_when_scanout_already_off() {
         // Firmware with pipe, plane, LVDS port and VCO all off: the
-        // quiesce must write NOTHING and wait NOTHING — the first write
-        // of the whole transaction is FP0 (the mode program's first
-        // write), and the first three writes are FP0, FP1, LVDS.
+        // quiesce must write NOTHING and wait NOTHING. The unlock
+        // prologue is NOT part of the quiesce and is unconditional —
+        // upstream's encoder->prepare runs whether or not the scanout is
+        // live — so the first write of the whole transaction is the
+        // PP_CONTROL key, and the mode program's first writes (FP0, FP1,
+        // LVDS) follow immediately with no quiesce write between.
         let mut mmio = SequenceMmio::new();
         mmio.inner
             .set_read(REG_PIPEBCONF, SEED.pipeconf & !PIPECONF_ENABLE);
@@ -2336,12 +2560,19 @@ mod tests {
         assert_eq!(
             mmio.events[0],
             Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control | PP_CONTROL_UNLOCK_REGS,
+            }
+        );
+        assert_eq!(
+            mmio.events[1],
+            Event::Write {
                 reg: REG_FP0_B,
                 value: solve_pll(Mode::MODE_1280X800_60.dot_khz).unwrap().fp0
             }
         );
-        assert_eq!(mmio.events[1].write_reg(), Some(REG_FP1_B));
-        assert_eq!(mmio.events[2].write_reg(), Some(REG_LVDS));
+        assert_eq!(mmio.events[2].write_reg(), Some(REG_FP1_B));
+        assert_eq!(mmio.events[3].write_reg(), Some(REG_LVDS));
     }
 
     #[test]
@@ -2592,5 +2823,239 @@ mod tests {
         assert_eq!(mmio.inner.read32(REG_HTOTAL_B), stale_htotal);
         assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
         assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
+    }
+
+    #[test]
+    fn quiesce_never_touches_the_lvds_port() {
+        // The 2026-12-19 removal, pinned: with the firmware scanout RUNNING
+        // and the LVDS port enabled (the exact hw-v5 entry state whose
+        // port-off ack failed the run), the transaction performs NO
+        // REG_LVDS write before the mode program's first FP0 write — the
+        // quiesce is unlock → plane → pipe → DPLL only, and REG_LVDS is
+        // written exactly once, by the mode program's RMW. MUTATION
+        // KILLED: re-adding the old Q3 port-off write (or any other
+        // quiesce-time LVDS touch) puts a Write{REG_LVDS} event between
+        // the prologue and FP0 and fails the first assert; a second LVDS
+        // write anywhere fails the count assert.
+        let mut mmio = SequenceMmio::new();
+        mmio.inner.set_read(REG_DPLL_B, 0x9802_6000); // VCO on — the hw-v5 entry state
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+
+        let first_fp0 = mmio
+            .events
+            .iter()
+            .position(|e| e.write_reg() == Some(REG_FP0_B))
+            .expect("the mode program wrote FP0");
+        assert!(
+            !mmio.events[..first_fp0]
+                .iter()
+                .any(|e| e.write_reg() == Some(REG_LVDS)),
+            "no LVDS write may precede the mode program's first FP0 write"
+        );
+        assert_eq!(
+            mmio.events
+                .iter()
+                .filter(|e| e.write_reg() == Some(REG_LVDS))
+                .count(),
+            1,
+            "exactly the mode program's LVDS RMW"
+        );
+    }
+
+    #[test]
+    fn unlock_prologue_precedes_every_mode_write_with_low_bits_intact() {
+        // The unlock prologue (upstream `intel_lvds_prepare`): the FIRST
+        // write of the whole transaction is PP_CONTROL ORed with
+        // `PANEL_UNLOCK_REGS` — before any quiesce disable and before any
+        // mode-set register write — and the low 16 bits are byte-identical
+        // to the snapshot (RMW: only the key is ORed, the firmware's panel
+        // power bits are never touched). MUTATION KILLED: removing the
+        // prologue leaves no PP_CONTROL write at index 0; writing a fixed
+        // constant instead of the RMW (dropping the low bits) or
+        // re-adding stray high bits fails the exact-value assert.
+        let mut mmio = SequenceMmio::new();
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+
+        assert_eq!(
+            mmio.events[0],
+            Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control | PP_CONTROL_UNLOCK_REGS,
+            },
+            "the unlock prologue is the transaction's first write"
+        );
+        // Low bits byte-identical to the original: the RMW ORs only the
+        // key (bits 31:16).
+        let Event::Write {
+            reg: _,
+            value: unlocked,
+        } = mmio.events[0]
+        else {
+            unreachable!("events[0] was just asserted to be a write")
+        };
+        assert_eq!(
+            unlocked & 0x0000_FFFF,
+            SEED.pp_control & 0x0000_FFFF,
+            "the firmware's panel-power bits survive the OR"
+        );
+        assert_eq!(
+            unlocked & PP_CONTROL_UNLOCK_REGS,
+            PP_CONTROL_UNLOCK_REGS,
+            "the key is set"
+        );
+        // ... and it precedes the first mode-set register write (FP0) —
+        // every write that needs the unlock happens after it.
+        let first_fp0 = mmio
+            .events
+            .iter()
+            .position(|e| e.write_reg() == Some(REG_FP0_B))
+            .expect("the mode program wrote FP0");
+        assert!(first_fp0 > 0, "FP0 comes after the unlock prologue");
+    }
+
+    #[test]
+    fn unlock_prologue_is_a_value_noop_when_the_key_is_already_set() {
+        // Firmware that already holds the unlock key: the prologue's OR is
+        // value-identical, the gate passes trivially, the mode program
+        // runs, and the final relock restores the exact original — key
+        // state included.
+        let pp_seed = SEED.pp_control | PP_CONTROL_UNLOCK_REGS;
+        let mut mmio = SequenceMmio::new();
+        mmio.inner.set_read(REG_PP_CONTROL, pp_seed);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+        assert_eq!(
+            mmio.events[0],
+            Event::Write {
+                reg: REG_PP_CONTROL,
+                value: pp_seed,
+            },
+            "the OR is value-identical when the key is already set"
+        );
+        assert_eq!(
+            mmio.inner.read32(REG_PP_CONTROL),
+            pp_seed,
+            "the relock restores the exact original, key included"
+        );
+    }
+
+    #[test]
+    fn success_relocks_pp_control_to_the_exact_original() {
+        // Upstream's `intel_lvds_commit` undo, exact: after the final
+        // expectations table passes, the transaction's LAST write is
+        // PP_CONTROL carrying the exact snapshotted value — not a masked
+        // fragment (upstream's `val & 0x3` would drop every firmware bit
+        // above bit 1) and not the unlocked value. MUTATION KILLED:
+        // removing the relock leaves PP_CONTROL at the unlocked value and
+        // fails both asserts; restoring a masked value fails the value
+        // assert.
+        let mut mmio = SequenceMmio::new();
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert!(
+            matches!(result, ModeSetResult::Success(_)),
+            "got {result:?}"
+        );
+
+        assert_eq!(
+            mmio.inner.read32(REG_PP_CONTROL),
+            SEED.pp_control,
+            "PP_CONTROL ends at the exact firmware value"
+        );
+        assert_eq!(
+            mmio.events.last(),
+            Some(&Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control,
+            }),
+            "the relock is the transaction's last write"
+        );
+    }
+
+    #[test]
+    fn rollback_restores_pp_control_last_with_the_exact_original() {
+        // The rollback's restore-order invariant: PP_CONTROL (the unlock
+        // key's register) is the LAST register restored, after the control
+        // words — if the unlock is what lets the FP/timing writes land on
+        // this silicon, restoring the scanned-out values with the lock
+        // already back would silently no-op them. Triggered here by a
+        // one-shot FP1 write refusal; the restore completes and its final
+        // write is PP_CONTROL with the exact snapshot value. MUTATION
+        // KILLED: moving the PP_CONTROL restore anywhere earlier (or
+        // dropping it) makes some other write the last event and fails
+        // the last-event assert; a restore that leaves the key set fails
+        // the value assert.
+        let mut mmio = SequenceMmio::with_one_shot_refusal(REG_FP1_B);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        assert_eq!(result, ModeSetResult::WriteRefused { reg: REG_FP1_B });
+
+        assert_eq!(
+            mmio.events.last(),
+            Some(&Event::Write {
+                reg: REG_PP_CONTROL,
+                value: SEED.pp_control,
+            }),
+            "the rollback's last write is the PP_CONTROL restore"
+        );
+        // The control words went back immediately before it, in the
+        // upstream enable order (pipe, then plane).
+        let n = mmio.events.len();
+        assert_eq!(mmio.events[n - 2].write_reg(), Some(REG_DSPBCNTR));
+        assert_eq!(mmio.events[n - 3].write_reg(), Some(REG_PIPEBCONF));
+        // And the end state is the exact firmware state.
+        assert_eq!(mmio.inner.read32(REG_PP_CONTROL), SEED.pp_control);
+        assert_eq!(mmio.inner.read32(REG_FP1_B), SEED.fp1);
+    }
+
+    #[test]
+    fn unlock_gate_failure_is_fail_closed() {
+        // A PP_CONTROL that accepts the unlock write but never reads the
+        // key back (the stuck-register shape of the 2026-12-19 runs, on
+        // the unlock register itself): the bounded gate must fail the
+        // transaction BEFORE any mode-set write, and the rollback must
+        // still complete — its own PP_CONTROL put writes the snapshot
+        // value, which the sticky register serves. MUTATION KILLED: a
+        // "warn and continue" path writes FP0, so pll_immediate[0] would
+        // be Some and the result a later mismatch or Success.
+        let mut mmio = StickyValueMmio {
+            inner: seeded_mmio(),
+            reg: REG_PP_CONTROL,
+            value: SEED.pp_control,
+        };
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
+        let ModeSetResult::RegReadbackMismatch(report) = result else {
+            panic!("expected RegReadbackMismatch, got {result:?}")
+        };
+        assert_eq!(report.count, 1, "the unlock gate is the only divergence");
+        assert_eq!(report.first().reg, REG_PP_CONTROL);
+        assert_eq!(
+            report.first().expected,
+            SEED.pp_control | PP_CONTROL_UNLOCK_REGS
+        );
+        assert_eq!(report.first().actual, SEED.pp_control);
+        assert!(
+            report.pll_immediate[0].is_none(),
+            "no PLL write may follow a failed unlock gate"
+        );
+        // The rollback completed: the end state is the exact firmware state.
+        assert_eq!(mmio.inner.read32(REG_PIPEBCONF), SEED.pipeconf);
+        assert_eq!(mmio.inner.read32(REG_DSPBCNTR), SEED.dspcntr);
+        assert_eq!(mmio.inner.read32(REG_FP0_B), SEED.fp0);
     }
 }

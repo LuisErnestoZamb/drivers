@@ -79,6 +79,22 @@ pub const PP_CONTROL_BACKLIGHT_ON: u32 = 1 << 1;
 /// PP_CONTROL bit 2: Panel unlock retry.
 pub const PP_CONTROL_UNLOCK_RETRY: u32 = 1 << 2;
 
+/// PP_CONTROL bits 31:16: the mode-set register unlock key.
+///
+/// Linux v2.6.39 `i915_reg.h` line 3250: `PANEL_UNLOCK_REGS (0xabcd << 16)`.
+/// `intel_lvds_prepare` (intel_lvds.c:399-427) ORs it into PP_CONTROL as the
+/// encoder->prepare step of every mode set — "We try to do the minimum that
+/// is necessary in order to unlock the registers for mode setting", and the
+/// DRM helper runs encoder->prepare BEFORE the crtc teardown
+/// (drm_crtc_helper.c:385-396) — and `intel_lvds_commit` (lines 429-452)
+/// clears it again as the very last encoder->commit (line 426), "Undo any
+/// unlocking done in prepare to prevent accidental adjustment of the
+/// registers". The 2026-12-19 hardware runs are consistent with the key
+/// being load-bearing on i945 silicon: the registers whose writes were
+/// ignored (FP0_B/FP1_B/DPLL_B, the pipe timings) are exactly the mode-set
+/// register set, while plane-side registers landed.
+pub const PP_CONTROL_UNLOCK_REGS: u32 = 0xabcd << 16;
+
 /// Panel power state (from PP_STATUS bits 2:0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelPowerState {
