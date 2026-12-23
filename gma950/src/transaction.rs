@@ -140,9 +140,10 @@
 #![allow(dead_code)]
 
 use super::{
-    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio, Mode,
-    ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PP_CONTROL_UNLOCK_REGS,
-    PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE,
+    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE,
+    LVDS_A3_POWER_MASK, LVDS_A3_POWER_UP, Mmio, Mode, ModeRegs, PFIT_8TO6_DITHER_ENABLE,
+    PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PP_CONTROL_UNLOCK_REGS, PllSetting,
+    QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE,
     REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS,
     REG_PFIT_CONTROL, REG_PIPEBCONF, REG_PIPEBSRC, REG_PP_CONTROL, REG_VBLANK_B, REG_VSYNC_B,
     REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
@@ -938,9 +939,17 @@ pub fn modeset_transactional<M: Mmio>(
     // Panel fitter off, with the pipe proven off. The mode is programmed at
     //     the size it is scanned out, so nothing must rescale it; a fitter
     //     the firmware left on for its own VBE mode would stretch or crop
-    //     ours (upstream writes 0 for a native mode, `intel_lvds.c`).
-    if snapshot.pfit_control != 0 {
-        if mmio.write32(REG_PFIT_CONTROL, 0).is_err() {
+    //     ours. On Gen < 4 the same register also dithers 8-bit colour to a
+    //     6-bit panel (upstream `intel_lvds.c`: `PANEL_8TO6_DITHER_ENABLE`
+    //     when the panel is 18-bit), so that bit follows the A3 pair the
+    //     firmware left: down means an 18-bit panel.
+    let pfit_new = if snapshot.lvds & LVDS_A3_POWER_MASK == LVDS_A3_POWER_UP {
+        0
+    } else {
+        PFIT_8TO6_DITHER_ENABLE
+    };
+    if snapshot.pfit_control != pfit_new {
+        if mmio.write32(REG_PFIT_CONTROL, pfit_new).is_err() {
             return rollback(
                 mmio,
                 &snapshot,
@@ -949,11 +958,11 @@ pub fn modeset_transactional<M: Mmio>(
                 },
             );
         }
-        if let Err(actual) = poll_equal(mmio, REG_PFIT_CONTROL, 0) {
+        if let Err(actual) = poll_equal(mmio, REG_PFIT_CONTROL, pfit_new) {
             return rollback(
                 mmio,
                 &snapshot,
-                gate_failure(REG_PFIT_CONTROL, 0, actual, &pll_immediate),
+                gate_failure(REG_PFIT_CONTROL, pfit_new, actual, &pll_immediate),
             );
         }
     }
@@ -1314,7 +1323,7 @@ pub fn modeset_transactional<M: Mmio>(
         (REG_FP1_B, pll.fp0),
         (REG_DPLL_B, pll.dpll),
         (REG_LVDS, lvds_new),
-        (REG_PFIT_CONTROL, 0),
+        (REG_PFIT_CONTROL, pfit_new),
         (REG_HTOTAL_B, regs.htotal),
         (REG_HBLANK_B, regs.hblank),
         (REG_HSYNC_B, regs.hsync),
@@ -2419,8 +2428,11 @@ mod tests {
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0, 32);
         assert!(matches!(result, ModeSetResult::Success(_)));
-        assert_eq!(mmio.read32(REG_PFIT_CONTROL), 0);
-        let fitter_off = mmio.write_index(REG_PFIT_CONTROL, 0).unwrap();
+        // The seeded port drives an 18-bit panel: scaling off, dither on.
+        assert_eq!(mmio.read32(REG_PFIT_CONTROL), PFIT_8TO6_DITHER_ENABLE);
+        let fitter_off = mmio
+            .write_index(REG_PFIT_CONTROL, PFIT_8TO6_DITHER_ENABLE)
+            .unwrap();
         let pipe_off = mmio
             .write_index(REG_PIPEBCONF, SEED.pipeconf & !PIPECONF_ENABLE)
             .unwrap();
@@ -2430,6 +2442,16 @@ mod tests {
             .position(|w| w.reg == REG_HTOTAL_B)
             .unwrap();
         assert!(pipe_off < fitter_off && fitter_off < first_timing);
+    }
+
+    #[test]
+    fn a_24_bit_panel_is_not_dithered() {
+        let mut mmio = seeded_mmio();
+        mmio.set_read(REG_LVDS, SEED.lvds | LVDS_A3_POWER_UP);
+        mmio.set_read(REG_PFIT_CONTROL, 0x8000_2668);
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0, 32);
+        assert!(matches!(result, ModeSetResult::Success(_)));
+        assert_eq!(mmio.read32(REG_PFIT_CONTROL), 0);
     }
 
     #[test]
@@ -2581,6 +2603,10 @@ mod tests {
             },
             Event::WaitPipeOff,
             Event::Write {
+                reg: REG_PFIT_CONTROL,
+                value: PFIT_8TO6_DITHER_ENABLE,
+            },
+            Event::Write {
                 reg: REG_DPLL_B,
                 value: vco_on & !DPLL_VCO_ENABLE, // the guarded VCO-off
             },
@@ -2629,6 +2655,9 @@ mod tests {
         mmio.inner
             .set_read(REG_DSPBCNTR, SEED.dspcntr & !DSPCNTR_ENABLE);
         mmio.inner.set_read(REG_LVDS, SEED.lvds & !LVDS_PORT_EN);
+        // The fitter register already holds the wanted value.
+        mmio.inner
+            .set_read(REG_PFIT_CONTROL, PFIT_8TO6_DITHER_ENABLE);
 
         let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0xC000_0000, 32);
         assert!(

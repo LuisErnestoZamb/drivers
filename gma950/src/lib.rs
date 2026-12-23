@@ -193,6 +193,8 @@ pub const REG_LVDS: u32 = 0x61180;
 pub const REG_PFIT_CONTROL: u32 = 0x61230;
 /// `PFIT_ENABLE` (Linux v2.6.39 `i915_reg.h`).
 pub const PFIT_ENABLE: u32 = 1 << 31;
+/// `PANEL_8TO6_DITHER_ENABLE` (Linux v2.6.39 `i915_reg.h`), Gen < 4 only.
+pub const PFIT_8TO6_DITHER_ENABLE: u32 = 1 << 3;
 
 /// PIPEBSTAT bit 1 — vertical blank status, latched each vblank,
 /// write-1-to-clear. Linux v2.6.39 `i915_reg.h` line 2322
