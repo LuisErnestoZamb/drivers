@@ -140,11 +140,11 @@
 #![allow(dead_code)]
 
 use super::{
-    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPBCNTR_GAMMA_ENABLE, DSPCNTR_32BPP_NO_ALPHA,
-    DSPCNTR_ENABLE, Mmio, Mode, ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION,
-    PP_CONTROL_UNLOCK_REGS, PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR,
-    REG_DSPBPOS, REG_DSPBSIZE, REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B,
-    REG_HTOTAL_B, REG_LVDS, REG_PIPEBCONF, REG_PIPEBSRC, REG_PP_CONTROL, REG_VBLANK_B, REG_VSYNC_B,
+    DISPPLANE_SEL_PIPE_B, DPLL_VCO_ENABLE, DSPCNTR_32BPP_NO_ALPHA, DSPCNTR_ENABLE, Mmio, Mode,
+    ModeRegs, PIPECONF_ENABLE, PIPECONF_INTERLACE_W_FIELD_INDICATION, PP_CONTROL_UNLOCK_REGS,
+    PllSetting, QuiesceTimeout, REG_DPLL_B, REG_DSPBADDR, REG_DSPBCNTR, REG_DSPBPOS, REG_DSPBSIZE,
+    REG_DSPBSTRIDE, REG_FP0_B, REG_FP1_B, REG_HBLANK_B, REG_HSYNC_B, REG_HTOTAL_B, REG_LVDS,
+    REG_PFIT_CONTROL, REG_PIPEBCONF, REG_PIPEBSRC, REG_PP_CONTROL, REG_VBLANK_B, REG_VSYNC_B,
     REG_VTOTAL_B, compose_lvds, encode_mode, solve_pll,
 };
 
@@ -172,6 +172,8 @@ pub struct ModeSnapshot {
     pub dpll: u32,
     /// LVDS port control (live RMW source)
     pub lvds: u32,
+    /// Live PFIT_CONTROL panel-fitter register.
+    pub pfit_control: u32,
     /// Pipe timing registers
     pub htotal: u32,
     /// Horizontal blanking
@@ -217,6 +219,7 @@ impl ModeSnapshot {
             fp1: mmio.read32(REG_FP1_B),
             dpll: mmio.read32(REG_DPLL_B),
             lvds: mmio.read32(REG_LVDS),
+            pfit_control: mmio.read32(REG_PFIT_CONTROL),
             htotal: mmio.read32(REG_HTOTAL_B),
             hblank: mmio.read32(REG_HBLANK_B),
             hsync: mmio.read32(REG_HSYNC_B),
@@ -350,6 +353,17 @@ impl ModeSnapshot {
             mmio.wait_pipe_off().map_err(RestoreError::Quiesce)?;
         }
 
+        // The panel fitter only moves while the pipe is off, and only when
+        // the forward sequence got as far as changing it.
+        if mmio.read32(REG_PFIT_CONTROL) != self.pfit_control {
+            Self::put(
+                mmio,
+                REG_PFIT_CONTROL,
+                self.pfit_control,
+                RestoreError::PanelFitter,
+            )?;
+        }
+
         // 6) Stride, then base — the plane is disabled, flushed and
         //    vblank-proven off, and the pipe is proven off, so a transient
         //    stride/base pair cannot be scanned out. DSPBADDR latches the
@@ -435,6 +449,8 @@ pub enum RestoreError {
     Quiesce(QuiesceTimeout),
     /// The pipe-enable clear (or its readback) failed.
     PipeOff,
+    /// Failed to restore PFIT_CONTROL.
+    PanelFitter,
     /// Failed to write (or read back) the stride.
     Stride,
     /// Failed to write (or read back) the framebuffer base.
@@ -464,7 +480,7 @@ pub enum RestoreError {
 /// Length of the full-readback table: every register the forward sequence
 /// programs. Bounds [`ReadbackReport`]'s divergence array (one divergence
 /// per table row, at most).
-pub const READBACK_TABLE_LEN: usize = 17;
+pub const READBACK_TABLE_LEN: usize = 18;
 
 /// One readback divergence: the register, the exact value the transaction
 /// wrote, and the value read back after the forward sequence.
@@ -919,6 +935,29 @@ pub fn modeset_transactional<M: Mmio>(
     //     once, by the mode program's RMW below — and still restored by
     //     the rollback.
 
+    // Panel fitter off, with the pipe proven off. The mode is programmed at
+    //     the size it is scanned out, so nothing must rescale it; a fitter
+    //     the firmware left on for its own VBE mode would stretch or crop
+    //     ours (upstream writes 0 for a native mode, `intel_lvds.c`).
+    if snapshot.pfit_control != 0 {
+        if mmio.write32(REG_PFIT_CONTROL, 0).is_err() {
+            return rollback(
+                mmio,
+                &snapshot,
+                ModeSetResult::WriteRefused {
+                    reg: REG_PFIT_CONTROL,
+                },
+            );
+        }
+        if let Err(actual) = poll_equal(mmio, REG_PFIT_CONTROL, 0) {
+            return rollback(
+                mmio,
+                &snapshot,
+                gate_failure(REG_PFIT_CONTROL, 0, actual, &pll_immediate),
+            );
+        }
+    }
+
     // Q4) DPLL VCO off (upstream's guarded DPMS-off DPLL disable) — the
     //     acknowledgment the 2026-12-19 run was missing: its VCO-off
     //     write read back VCO-ON immediately and the sequence charged on
@@ -1178,11 +1217,9 @@ pub fn modeset_transactional<M: Mmio>(
     };
 
     // 8) DSPBCNTR phases (lines 5155-5158, 2155-2187)
-    //     Phase 1: fresh gamma + pipe-B select, no enable
-    if mmio
-        .write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B)
-        .is_err()
-    {
+    //     Phase 1: fresh pipe-B select, no enable. No gamma bit: no
+    //     palette is loaded (see `DSPBCNTR_GAMMA_ENABLE`).
+    if mmio.write32(REG_DSPBCNTR, DISPPLANE_SEL_PIPE_B).is_err() {
         return rollback(
             mmio,
             &snapshot,
@@ -1277,6 +1314,7 @@ pub fn modeset_transactional<M: Mmio>(
         (REG_FP1_B, pll.fp0),
         (REG_DPLL_B, pll.dpll),
         (REG_LVDS, lvds_new),
+        (REG_PFIT_CONTROL, 0),
         (REG_HTOTAL_B, regs.htotal),
         (REG_HBLANK_B, regs.hblank),
         (REG_HSYNC_B, regs.hsync),
@@ -1782,7 +1820,7 @@ mod tests {
         mmio.write32(REG_DPLL_B, pll.dpll).unwrap();
         mmio.write32(REG_HTOTAL_B, regs.htotal).unwrap();
         mmio.write32(REG_PIPEBCONF, 0x0000_0000).unwrap();
-        mmio.write32(REG_DSPBCNTR, 0xD900_0000).unwrap();
+        mmio.write32(REG_DSPBCNTR, 0x9900_0000).unwrap();
         mmio.write32(REG_DSPBADDR, 0xC000_0000).unwrap();
 
         snap.restore(&mut mmio).expect("restore succeeds");
@@ -2375,6 +2413,48 @@ mod tests {
     }
 
     #[test]
+    fn a_running_panel_fitter_is_stopped_while_the_pipe_is_off() {
+        let mut mmio = seeded_mmio();
+        mmio.set_read(REG_PFIT_CONTROL, 0x8000_2668);
+
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0, 32);
+        assert!(matches!(result, ModeSetResult::Success(_)));
+        assert_eq!(mmio.read32(REG_PFIT_CONTROL), 0);
+        let fitter_off = mmio.write_index(REG_PFIT_CONTROL, 0).unwrap();
+        let pipe_off = mmio
+            .write_index(REG_PIPEBCONF, SEED.pipeconf & !PIPECONF_ENABLE)
+            .unwrap();
+        let first_timing = mmio
+            .writes
+            .iter()
+            .position(|w| w.reg == REG_HTOTAL_B)
+            .unwrap();
+        assert!(pipe_off < fitter_off && fitter_off < first_timing);
+    }
+
+    #[test]
+    fn rollback_puts_the_panel_fitter_back_before_the_pipe_runs() {
+        // Reads of HTOTAL: snapshot, write acknowledgment, final table. The
+        // third one fails the transaction after the fitter was stopped.
+        let mut mmio = ReadFaultMmio::new(REG_HTOTAL_B, 3, 0x0FFF_0FFF);
+        mmio.inner.set_read(REG_PFIT_CONTROL, 0x8000_2668);
+        let result = modeset_transactional(&mut mmio, &Mode::MODE_1280X800_60, 0, 32);
+        assert!(matches!(result, ModeSetResult::RegReadbackMismatch(_)));
+        assert_eq!(mmio.inner.read32(REG_PFIT_CONTROL), 0x8000_2668);
+        let fitter_back = mmio
+            .inner
+            .write_index(REG_PFIT_CONTROL, 0x8000_2668)
+            .unwrap();
+        let pipe_back = mmio
+            .inner
+            .writes
+            .iter()
+            .rposition(|w| w.reg == REG_PIPEBCONF)
+            .unwrap();
+        assert!(fitter_back < pipe_back);
+    }
+
+    #[test]
     fn transactional_modeset_keeps_lvds_rmw_and_gen3_plane_bits() {
         // The transactional path must perform the same preserved-state modeset
         // as `modeset_pipe_b`, not a blind full-register write.
@@ -2383,7 +2463,7 @@ mod tests {
         // read-modify-write composition (e.g. a fixed
         // PORT_EN|PIPE_B|A0A2|pairs constant), the border/A3/dither bits
         // seeded here disappear; if the plane write re-adds
-        // DISPPLANE_TRICKLE_FEED_DISABLE, the 0xD900_0000 literal breaks.
+        // DISPPLANE_TRICKLE_FEED_DISABLE, the 0x9900_0000 literal breaks.
         // The polarity is not part of the preserved set: it is derived from
         // the adjusted mode (MODE_1280X800_60 declares +hsync/−vsync), so
         // the seeded HSYNC bit must be reconciled away (upstream lines 4543
@@ -2418,7 +2498,7 @@ mod tests {
             written & (crate::LVDS_B0B3_POWER_MASK | crate::LVDS_CLKB_POWER_MASK),
             0
         );
-        assert_eq!(mmio.last_write(REG_DSPBCNTR), Some(0xD900_0000));
+        assert_eq!(mmio.last_write(REG_DSPBCNTR), Some(0x9900_0000));
     }
 
     /// A fake that serves a FIXED value for one register on every read,

@@ -410,7 +410,7 @@ mod tests {
         assert!(state.pipeconf.enabled);
         assert!(!state.pipeconf.interlace_w_field_indication);
         assert!(state.plane.enabled);
-        assert!(state.plane.gamma);
+        assert!(!state.plane.gamma);
         assert!(state.plane.pipe_b);
         assert!(state.plane.fmt_32bpp_no_alpha);
         // The typed pixel-format decode agrees with the actual written

@@ -187,6 +187,12 @@ pub const REG_FP0_B: u32 = 0x06048;
 pub const REG_FP1_B: u32 = 0x0604C;
 pub const REG_DPLL_B: u32 = 0x06018;
 pub const REG_LVDS: u32 = 0x61180;
+/// Panel-fitter control (Linux v2.6.39 `i915_reg.h`: `PFIT_CONTROL`). The
+/// 945GM has one fitter, on pipe B. Firmware that shows a VBE mode smaller
+/// than the panel leaves it enabled.
+pub const REG_PFIT_CONTROL: u32 = 0x61230;
+/// `PFIT_ENABLE` (Linux v2.6.39 `i915_reg.h`).
+pub const PFIT_ENABLE: u32 = 1 << 31;
 
 /// PIPEBSTAT bit 1 — vertical blank status, latched each vblank,
 /// write-1-to-clear. Linux v2.6.39 `i915_reg.h` line 2322
@@ -292,6 +298,13 @@ pub const DSPCNTR_32BPP_NO_ALPHA: u32 = 6 << 26;
 /// Linux v2.6.39 drivers/gpu/drm/i915/intel_display.c lines 4890-4899:
 ///   DISPPLANE_GAMMA_ENABLE = 1 << 30
 ///   DISPPLANE_SEL_PIPE_B = 1 << 24
+///
+/// Never set by the modeset. The bit routes every pixel through the pipe's
+/// palette, and upstream sets it because `intel_crtc_load_lut` fills that
+/// palette in the same mode set. This crate does not load one, so setting it
+/// showed dark greys as blue and green on the MacBook2,1 (2026-12-23) while
+/// black and white looked right. The firmware ran the same plane with the
+/// bit clear (`DSPBCNTR = 0x99000000`).
 pub const DSPBCNTR_GAMMA_ENABLE: u32 = 1 << 30;
 pub const DISPPLANE_SEL_PIPE_B: u32 = 1 << 24;
 /// Trickle-feed disable (bit 14), **PCH-split only**.
@@ -895,8 +908,9 @@ pub fn modeset_pipe_b<M: Mmio>(
     //    pipe-B select, deliberately without the enable bit — the source
     //    enables the plane afterwards by RMW. The pixel-format field comes
     //    later, from the base update.
-    mmio.write32(REG_DSPBCNTR, DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B)
-        .ok()?;
+    //    Unlike upstream the gamma bit stays CLEAR: see
+    //    [`DSPBCNTR_GAMMA_ENABLE`].
+    mmio.write32(REG_DSPBCNTR, DISPPLANE_SEL_PIPE_B).ok()?;
     // Phase 2 — intel_enable_plane (lines 1571-1585, called at 5158): RMW of
     // the enable bit, skipped when already set.
     let dspcntr_live = mmio.read32(REG_DSPBCNTR);
@@ -1260,7 +1274,7 @@ mod tests {
         // Plane control phases: fresh control word (no enable, no pixel
         // format), then enable, then pixel format (no trickle feed on a
         // non-PCH Gen3 — v2.6.39 line 2184).
-        let dspcntr_fresh = DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+        let dspcntr_fresh = DISPPLANE_SEL_PIPE_B;
         let dspcntr_fresh_i = mmio.write_index(REG_DSPBCNTR, dspcntr_fresh).unwrap();
         let dspcntr_en_i = mmio
             .write_index(REG_DSPBCNTR, dspcntr_fresh | DSPCNTR_ENABLE)
@@ -1428,10 +1442,11 @@ mod tests {
     }
 
     #[test]
-    fn plane_b_modeset_includes_gamma_and_pipe_select() {
+    fn plane_b_modeset_selects_pipe_b_without_the_unloaded_palette() {
         // Execute modeset_pipe_b and verify the final DSPBCNTR write against
-        // the source-derived literal: enable (31) + gamma (30) +
-        // 32bpp-no-alpha (29:26 = 6) + pipe-B select (24) = 0xD900_0000. The
+        // the source-derived literal: enable (31) +
+        // 32bpp-no-alpha (29:26 = 6) + pipe-B select (24) = 0x9900_0000,
+        // the value the MacBook2,1 firmware itself ran. The
         // enable bit arrives via intel_enable_plane's RMW and the pixel
         // format via intel_pipe_set_base's RMW (issue #8). Trickle-feed
         // disable (bit 14) is deliberately absent: Linux v2.6.39
@@ -1440,7 +1455,6 @@ mod tests {
         // Linux v2.6.39 intel_display.c / i915_reg.h:
         //   DSPCNTR_ENABLE = 1 << 31
         //   DSPCNTR_32BPP_NO_ALPHA = 6 << 26
-        //   DSPBCNTR_GAMMA_ENABLE = 1 << 30
         //   DISPPLANE_SEL_PIPE_B = 1 << 24
         let mut mmio = FakeMmio::new();
         let mode = Mode::MODE_1280X800_60;
@@ -1448,19 +1462,20 @@ mod tests {
         let _regs = modeset_pipe_b(&mut mmio, &mode, fb, 32).expect("modeset");
 
         // Verify the actual DSPBCNTR write value against source-derived literal
-        let expected_plane_ctrl: u32 = 0xD900_0000;
+        let expected_plane_ctrl: u32 = 0x9900_0000;
         assert_eq!(
             mmio.last_write(REG_DSPBCNTR),
             Some(expected_plane_ctrl),
-            "REG_DSPBCNTR should be 0xD900_0000 (enable + 32bpp + gamma + pipe-B)"
+            "REG_DSPBCNTR should be 0x9900_0000 (enable + 32bpp + pipe-B)"
         );
 
         // Verify the value has correct bit composition
         let plane_ctrl = mmio.last_write(REG_DSPBCNTR).unwrap();
         assert!(plane_ctrl & DSPCNTR_ENABLE != 0, "enable bit set");
-        assert!(
-            plane_ctrl & DSPBCNTR_GAMMA_ENABLE != 0,
-            "gamma enable bit set"
+        assert_eq!(
+            plane_ctrl & DSPBCNTR_GAMMA_ENABLE,
+            0,
+            "no palette is loaded, so pixels must bypass it"
         );
         assert!(
             plane_ctrl & DISPPLANE_SEL_PIPE_B != 0,
@@ -1712,7 +1727,7 @@ mod tests {
             .filter(|w| w.reg == REG_DSPBCNTR)
             .map(|w| w.value)
             .collect();
-        let fresh = DSPBCNTR_GAMMA_ENABLE | DISPPLANE_SEL_PIPE_B;
+        let fresh = DISPPLANE_SEL_PIPE_B;
         assert_eq!(
             dspcntr_writes,
             [
@@ -1801,7 +1816,7 @@ mod tests {
         );
         assert_eq!(
             final_write,
-            0xD900_0000 | MARKER,
+            0x9900_0000 | MARKER,
             "fresh+enable+pixel format, merged with the live marker bit"
         );
     }
