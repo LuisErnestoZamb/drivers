@@ -9,6 +9,7 @@
 //!
 //! - [`power`](crate::power): Panel power sequencing via PP_STATUS/PP_CONTROL
 //!   (GMCH internal sequencer, pre-PCH; Intel 945 datasheets §10.5.4.2-10.5.4.3)
+//! - [`backlight`](crate::backlight): Panel brightness via BLC_PWM_CTL
 //! - [`edid`](crate::edid): EDID base-block parsing and LVDS panel-mode contract
 //! - [`probe`](crate::probe): Read-only probe of live pipe-B/plane-B state
 //! - [`transaction`](crate::transaction): Transactional modeset with rollback
@@ -18,11 +19,13 @@
 
 extern crate alloc;
 
+mod backlight;
 mod edid;
 mod power;
 mod probe;
 mod transaction;
 
+pub use backlight::{Backlight, BacklightError, REG_BLC_PWM_CTL, read_backlight, set_backlight};
 pub use edid::{
     EDID_BLOCK_LEN, EdidBase, EdidError, LvdsChannel, PanelMode, PanelModeError, PanelSync,
     SyncPolarity, channel_for_dot_khz, parse_base_block,
